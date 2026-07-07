@@ -4,4 +4,13 @@ docs/_build
 dist/
 build/
 
-*/__pycache__
+**/__pycache__/
+
+# Large binary data and model files
+*.npz
+*.pkl
+
+# Generated output directories
+job_outputs/
+**/runs/
+**/old_scripts/

@@ -923,7 +923,7 @@ def evolve_modes_batched( *, tau_max, tau_out, param, kmodes,
 
 
 
-def evolve_perturbations( *, param, aexp_out, kmin : float, kmax : float, num_k : int,
+def evolve_perturbations( *, param, aexp_out, kmodes : jax.Array = None, kmin : float = None, kmax : float = None, num_k : int = None,
                          lmaxg : int = 11, lmaxgp : int = 11, lmaxr : int = 11, lmaxnu : int = 8,
                          nqmax : int = 3, rtol: float = 1e-4, atol: float = 1e-4,
                          pcoeff : float = 0.25, icoeff : float = 0.80, dcoeff : float = 0.0,
@@ -936,12 +936,14 @@ def evolve_perturbations( *, param, aexp_out, kmin : float, kmax : float, num_k 
         dictionary of parameters and interpolated functions
     aexp_out : jnp.ndarray
         array of scale factors at which to output
-    kmin : float
-        minimum wavenumber [in units 1/Mpc]
-    kmax : float
-        maximum wavenumber [in units 1/Mpc]
-    num_k : int
-        number of wavenumbers
+    kmodes : jax.Array, optional
+        custom array of wavenumbers [in units 1/Mpc]; if provided, kmin/kmax/num_k are ignored
+    kmin : float, optional
+        minimum wavenumber [in units 1/Mpc]; required if kmodes is not provided
+    kmax : float, optional
+        maximum wavenumber [in units 1/Mpc]; required if kmodes is not provided
+    num_k : int, optional
+        number of wavenumbers; required if kmodes is not provided
     lmaxg : int
         maximum multipole for photon temperature
     lmaxgp : int
@@ -963,11 +965,18 @@ def evolve_perturbations( *, param, aexp_out, kmin : float, kmax : float, num_k 
         array of shape (num_k, nout, nvar) containing the perturbations
     k : jnp.ndarray
         array of shape (num_k) containing the wavenumbers [in units 1/Mpc]
+    param : dict
+        updated parameter dictionary
     """
-    if dologk:
-        kmodes = jnp.geomspace(kmin, kmax, num_k)
+    if kmodes is not None:
+        kmodes = jnp.asarray(kmodes)
+    elif kmin is not None and kmax is not None and num_k is not None:
+        if dologk:
+            kmodes = jnp.geomspace(kmin, kmax, num_k)
+        else:
+            kmodes = jnp.linspace(kmin, kmax, num_k)
     else:
-        kmodes = jnp.linspace(kmin, kmax, num_k)
+        raise ValueError("Either kmodes or all of kmin, kmax, num_k must be provided")
     
 
     # determine output times from aexp_out
