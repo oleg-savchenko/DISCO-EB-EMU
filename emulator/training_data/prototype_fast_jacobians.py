@@ -188,6 +188,139 @@ class Rodas5TransformedDDM(Rodas5Transformed):
         return y1, k8, dense_info, None, drx.RESULTS.successful
 
 
+# ── Solver variant: EXACT tangents with shared LU via iterative refinement ────
+
+class Rodas5TransformedSharedLU(Rodas5Transformed):
+    """Rodas5Transformed with exact forward-mode tangents that reuse the
+    primal LU factorisation (staggered direct method, exact variant).
+
+    Each stage solve k = W^-1 rhs is written as one step of differentiable
+    iterative refinement around a stopped-gradient solve:
+
+        k0 = stop_grad(LU^-1 rhs)
+        k  = k0 + LU^-1 (rhs - W k0)     with W k0 a differentiable matvec
+
+    Primal: rhs - W k0 ~ 0, so k = k0 (plus a tiny refinement correction).
+    Tangent: dk0 = 0, hence dk = W^-1 (drhs - dW k0) — the EXACT derivative of
+    the stage equation, with dW k0 = -(dJ) k0 + d(1/(dt*gamma)) k0 obtained by
+    plain AD of the matvec (a Hessian-vector product; no O(n^3) work, unlike
+    generic differentiation of lu_factor). Jacobians match Rodas5Transformed
+    under jacfwd up to roundoff; only the cost changes."""
+
+    def step(self, terms, t0, t1, y0, args, solver_state, made_jump):
+        del solver_state, made_jump
+
+        n = y0.shape[0]
+        dt = terms.contr(t0, t1)
+
+        dtC21 = C21 / dt
+        dtC31 = C31 / dt
+        dtC32 = C32 / dt
+        dtC41 = C41 / dt
+        dtC42 = C42 / dt
+        dtC43 = C43 / dt
+        dtC51 = C51 / dt
+        dtC52 = C52 / dt
+        dtC53 = C53 / dt
+        dtC54 = C54 / dt
+        dtC61 = C61 / dt
+        dtC62 = C62 / dt
+        dtC63 = C63 / dt
+        dtC64 = C64 / dt
+        dtC65 = C65 / dt
+        dtC71 = C71 / dt
+        dtC72 = C72 / dt
+        dtC73 = C73 / dt
+        dtC74 = C74 / dt
+        dtC75 = C75 / dt
+        dtC76 = C76 / dt
+        dtC81 = C81 / dt
+        dtC82 = C82 / dt
+        dtC83 = C83 / dt
+        dtC84 = C84 / dt
+        dtC85 = C85 / dt
+        dtC86 = C86 / dt
+        dtC87 = C87 / dt
+
+        dtd1 = dt * d1
+        dtd2 = dt * d2
+        dtd3 = dt * d3
+        dtd4 = dt * d4
+        dtd5 = dt * d5
+        dtgamma = dt * gamma
+
+        I = jnp.eye(n)
+        J = jax.jacfwd(lambda y: terms.vf(t=t0, y=y, args=args))(y0)
+        W = jax.lax.stop_gradient(I / dtgamma - J)
+        LU, piv = jax.scipy.linalg.lu_factor(W)
+
+        def solve(rhs):
+            k0 = jax.lax.stop_gradient(
+                jax.scipy.linalg.lu_solve((LU, piv), rhs))
+            # differentiable W @ k0: J k0 via one jvp of the vector field
+            Jk0 = jax.jvp(lambda yy: terms.vf(t=t0, y=yy, args=args),
+                          (y0,), (k0,))[1]
+            Wk0 = k0 / dtgamma - Jk0
+            return k0 + jax.scipy.linalg.lu_solve((LU, piv), rhs - Wk0)
+
+        dT = jax.jacfwd(lambda t: terms.vf(t=t, y=y0, args=args))(t0)
+
+        dy1 = terms.vf(t=t0, y=y0, args=args)
+        rhs = dy1 + dtd1 * dT
+        k1 = solve(rhs)
+
+        u = y0 + a21 * k1
+        du = terms.vf(t=t0 + c2 * dt, y=u, args=args)
+        rhs = du + dtd2 * dT + dtC21 * k1
+        k2 = solve(rhs)
+
+        u = y0 + a31 * k1 + a32 * k2
+        du = terms.vf(t=t0 + c3 * dt, y=u, args=args)
+        rhs = du + dtd3 * dT + (dtC31 * k1 + dtC32 * k2)
+        k3 = solve(rhs)
+
+        u = y0 + a41 * k1 + a42 * k2 + a43 * k3
+        du = terms.vf(t=t0 + c4 * dt, y=u, args=args)
+        rhs = du + dtd4 * dT + (dtC41 * k1 + dtC42 * k2 + dtC43 * k3)
+        k4 = solve(rhs)
+
+        u = y0 + a51 * k1 + a52 * k2 + a53 * k3 + a54 * k4
+        du = terms.vf(t=t0 + c5 * dt, y=u, args=args)
+        rhs = du + dtd5 * dT + (dtC51 * k1 + dtC52 * k2 + dtC53 * k3 + dtC54 * k4)
+        k5 = solve(rhs)
+
+        u = y0 + a61 * k1 + a62 * k2 + a63 * k3 + a64 * k4 + a65 * k5
+        du = terms.vf(t=t0 + dt, y=u, args=args)
+        rhs = du + (dtC61 * k1 + dtC62 * k2 + dtC63 * k3 + dtC64 * k4 + dtC65 * k5)
+        k6 = solve(rhs)
+
+        u = u + k6
+        du = terms.vf(t=t0 + dt, y=u, args=args)
+        rhs = du + (
+            dtC71 * k1 + dtC72 * k2 + dtC73 * k3 + dtC74 * k4 + dtC75 * k5 + dtC76 * k6
+        )
+        k7 = solve(rhs)
+
+        u = u + k7
+        du = terms.vf(t=t0 + dt, y=u, args=args)
+        rhs = du + (
+            dtC81 * k1
+            + dtC82 * k2
+            + dtC83 * k3
+            + dtC84 * k4
+            + dtC85 * k5
+            + dtC86 * k6
+            + dtC87 * k7
+        )
+        k8 = solve(rhs)
+
+        y1 = u + k8
+        du = terms.vf(t=t0 + dt, y=u, args=args)
+
+        dense_info = dict(y0=y0, y1=y1)
+        return y1, k8, dense_info, None, drx.RESULTS.successful
+
+
 # ── Perturbation solve with configurable solver/adjoint/rtol ──────────────────
 
 LMAXG = LMAXGP = LMAXR = LMAXNU = 11
@@ -321,7 +454,9 @@ def col_z_analytic(param, kmodes, aexp_out, tau_out, y_raw):
                 y=yy, param=param, kmode=k, lmaxg=LMAXG, lmaxgp=LMAXGP,
                 lmaxr=LMAXR, lmaxnu=LMAXNU, nqmax=NQMAX)[4],
             (y,), (f0,))
-        dtau_dz = param['tau_of_a_spline'].derivative(a_out) * (-a_out**2)
+        # .derivative() returns shape (1,) for scalar input -> squeeze
+        dtau_da = jnp.squeeze(param['tau_of_a_spline'].derivative(a_out))
+        dtau_dz = dtau_da * (-a_out**2)
         return (2.0 / LN10) * (ddeltam_dtau / deltam) * dtau_dz
 
     return jax.vmap(one_mode)(kmodes, y_raw[:, 0, :])
@@ -355,20 +490,26 @@ def make_jac_4lane(solver, adjoint, max_steps, rtol, atol):
 
 def make_jac_3lane(solver, adjoint, max_steps, rtol, atol):
     """(ob, oc, h) through the solver; n_s, lnAs and z analytic.
-    Costs one extra primal solve for the z column (in production this would be
-    fused with the jacfwd primal via has_aux)."""
+    The raw solution needed for the z column rides along as jacfwd aux, so no
+    extra primal solve is performed."""
     def f3(theta3, ns, lnAs, z, k_h):
         cosmo6 = jnp.array([theta3[0], theta3[1], theta3[2], ns, lnAs, z])
-        return log_pk(cosmo6, k_h, solver=solver, adjoint=adjoint,
-                      max_steps=max_steps, rtol=rtol, atol=atol)
-    jac3 = jax.jacfwd(f3, argnums=0)
-
-    def full(cosmo6, k_h):
-        J3 = jac3(cosmo6[:3], cosmo6[3], cosmo6[4], cosmo6[5], k_h)  # (Nk, 3)
         param, kmodes, aexp_out, tau_out, y_raw, _, _ = solve_raw(
             cosmo6, k_h, solver=solver, adjoint=adjoint,
             max_steps=max_steps, rtol=rtol, atol=atol)
-        cz = col_z_analytic(param, kmodes, aexp_out, tau_out, y_raw)
+        yout = jax.vmap(lambda k, y: convert_to_output_variables(
+            y=y[0], param=param, kmode=k,
+            lmaxg=LMAXG, lmaxgp=LMAXGP, lmaxr=LMAXR, lmaxnu=LMAXNU,
+            nqmax=NQMAX))(kmodes, y_raw)
+        Pk = get_power(k=kmodes, y=yout, idx=4, param=param) * theta3[2]**3
+        logp = jnp.log10(Pk + 1e-30)
+        return logp, (param, kmodes, aexp_out, tau_out, y_raw)
+
+    jac3 = jax.jacfwd(f3, argnums=0, has_aux=True)
+
+    def full(cosmo6, k_h):
+        J3, aux = jac3(cosmo6[:3], cosmo6[3], cosmo6[4], cosmo6[5], k_h)
+        cz = col_z_analytic(*aux)
         return jnp.stack([J3[:, 0], J3[:, 1], J3[:, 2],
                           col_ns(cosmo6, k_h), col_As(k_h), cz], axis=-1)
     return full
@@ -436,6 +577,8 @@ def main():
     p.add_argument('--fd-rtol', type=float, default=1e-6)
     p.add_argument('--v2-rtols', type=float, nargs='*', default=None,
                    help='additional rtol values at which to test the DDM variant')
+    p.add_argument('--variants', type=str, nargs='*', default=None,
+                   help='subset of variants to run, by prefix (e.g. V2 V5)')
     args = p.parse_args()
 
     print(f"devices: {jax.devices()}")
@@ -484,14 +627,29 @@ def main():
             print(f"  {label}: compile {tc:7.1f}s  run {trun:8.3f}s "
                   f"({args.batch / trun:.3f} cosmo/s)")
 
+    # FD ground truth first, so a failing variant cannot cost us the reference
+    J_fd = None
+    if args.fd and args.batch == 1:
+        print(f"\ncomputing FD ground truth at rtol={args.fd_rtol:g} ...")
+        t0 = time.time()
+        J_fd = fd_jacobian(cosmo, k_h, max_steps=max(args.max_steps, 4096),
+                           rtol=args.fd_rtol, atol=args.fd_rtol)[None]
+        print(f"  done in {time.time() - t0:.1f}s", flush=True)
+
     print("\n== Jacobian variants ==")
     results = {}
     order = []
 
     def run(name, jac_fn):
-        J, tc, trun = timed(batched(jac_fn), cosmos, k_h)
+        if args.variants and not any(name.startswith(v) for v in args.variants):
+            return
+        try:
+            J, tc, trun = timed(batched(jac_fn), cosmos, k_h)
+        except Exception as e:  # keep going; report the failure
+            print(f"  {name}: FAILED — {type(e).__name__}: {e}", flush=True)
+            return
         print(f"  {name}: compile {tc:7.1f}s  run {trun:8.3f}s "
-              f"({args.batch / trun:.3f} jac/s)")
+              f"({args.batch / trun:.3f} jac/s)", flush=True)
         results[name] = (J, trun)
         order.append(name)
 
@@ -516,16 +674,23 @@ def main():
     run('V4 (3-lane + analytic ns/As/z, exact solver)',
         make_jac_3lane(Rodas5Transformed(), drx.ForwardMode(),
                        args.max_steps, rt, rt))
+    run('V5 (3-lane + analytic ns/As/z, DDM shared LU)',
+        make_jac_3lane(Rodas5TransformedDDM(), drx.ForwardMode(),
+                       args.max_steps, rt, rt))
+    run('V6 (6-lane, exact shared LU)',
+        make_jac_6lane(Rodas5TransformedSharedLU(), drx.ForwardMode(),
+                       args.max_steps, rt, rt))
+    run('V7 (3-lane + analytic ns/As/z, exact shared LU)',
+        make_jac_3lane(Rodas5TransformedSharedLU(), drx.ForwardMode(),
+                       args.max_steps, rt, rt))
 
+    if not order:
+        print("no variants ran successfully")
+        return
     ref_name = order[0]
     J_ref = results[ref_name][0]
 
-    if args.fd and args.batch == 1:
-        print(f"\ncomputing FD ground truth at rtol={args.fd_rtol:g} ...")
-        t0 = time.time()
-        J_fd = fd_jacobian(cosmo, k_h, max_steps=max(args.max_steps, 4096),
-                           rtol=args.fd_rtol, atol=args.fd_rtol)[None]
-        print(f"  done in {time.time() - t0:.1f}s")
+    if J_fd is not None:
         results['FD truth'] = (J_fd, None)
         print("\n== accuracy vs FD ground truth ==")
         for name in order:

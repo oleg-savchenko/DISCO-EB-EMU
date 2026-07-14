@@ -14,3 +14,4 @@ build/
 job_outputs/
 **/runs/
 **/old_scripts/
+text_files/

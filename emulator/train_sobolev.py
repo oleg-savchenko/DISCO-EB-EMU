@@ -13,7 +13,7 @@ NOTE: each training step runs vmap(jacfwd(forward)) inside the backward pass,
 making each step ~6× more expensive than standard training. Reduce --batch-sizes
 if GPU memory is a concern.
 
-Default data: emulator/EH/training_data_eh.npz (contains dlogPk_dtheta).
+Default data: emulator/training_data/training_data_10k.npz (contains dlogPk_dtheta).
 To use DISCO-EB data, run generate_training_data.py with Jacobians enabled first.
 """
 
@@ -83,7 +83,8 @@ def predict(weights, h_params, param_mean, param_std, feat_mean, feat_std,
 # ── Loss functions ────────────────────────────────────────────────────────────
 
 def make_sobolev_loss_fn(param_mean, param_std, feat_mean, feat_std,
-                         loss_type, scalar_output_bias, lam, norm_jac=True):
+                         loss_type, scalar_output_bias, lam, jac_norm="none",
+                         jac_rms=None):
     """
     Factory: returns (_loss, _losses_all) with derivative term.
 
@@ -92,37 +93,33 @@ def make_sobolev_loss_fn(param_mean, param_std, feat_mean, feat_std,
 
     J_true shape: (batch, N_k, n_params) — raw ∂log10P/∂θ Jacobians.
 
-    norm_jac=True (default): derivative loss is computed on the fully normalised
-    Jacobian J_normed = J_raw · param_std / feat_std (dimensionless, σ_P per σ_θ).
-    Dividing by feat_std mirrors the standard P(k) loss weighting; multiplying by
-    param_std equalises parameter contributions.  Both loss terms then live in the
-    same internal normalised space, making λ=1 a natural starting point.
-
-    norm_jac=False: derivative loss is computed on raw ∂log10P/∂θ Jacobians
-    (original behaviour).
+    jac_norm chooses the scale by which the derivative residual is weighted
+    (--jac-norm):
+      'none'        raw ∂log10P/∂θ (original behaviour); _jac_scale = 1.
+      'feat_std'    fully normalised Jacobian J·param_std/feat_std
+                    (dimensionless, σ_P per σ_θ). Dividing by feat_std mirrors
+                    the standard P(k) loss weighting; multiplying by param_std
+                    equalises parameter contributions per 1-σ of the LHS box.
+      'rms_column'  data-driven: J / RMS_col(J_true), one scale per parameter
+                    (from jac_rms). Dimensionless and reparametrisation-
+                    invariant like feat_std, but weights each column by the RMS
+                    of J_true itself rather than by the LHS sampling width, so
+                    the objective is independent of the sampling design.
+      'rms_kcolumn' data-driven per-(k, column): J / RMS_samples(J_true).
+                    Warning: over-weights k-modes where J_true crosses zero.
+    For the rms_* modes jac_rms carries the precomputed RMS array (shape
+    (n_params,) or (N_k, n_params)); it is None otherwise.
     """
     def _fwd(weights, h_params, x):
         return forward(weights, h_params, param_mean, param_std,
                        feat_mean, feat_std, x, scalar_output_bias)
 
-    # Jacobian scale factor — shape (N_k, n_params), baked in as a compile-time
-    # constant so XLA folds it into the graph with no runtime overhead.
-    #
-    # With norm_jac=True we compute the loss on the fully normalised Jacobian:
-    #   J_normed = J_raw * param_std / feat_std   (dimensionless: σ_P per σ_θ)
-    #
-    # * dividing by feat_std[j] mirrors the standard P(k) loss, where the
-    #   residual (preds - Y) = (raw - Y_norm) * feat_std weights k-modes by
-    #   their output variability.  Dividing here puts the derivative residual
-    #   in the same normalised output space (units of raw, not log10 P).
-    # * multiplying by param_std[k] removes the dependence on raw parameter
-    #   units, so a 1-σ shift in ω_b and a 1-σ shift in z contribute equally.
-    #
-    # The result is ∂raw[j]/∂x_norm[k] — the Jacobian of the network's own
-    # internal (normalised) output w.r.t. its (normalised) input — matched
-    # against J_true rescaled to the same space.  Both loss terms then live in
-    # the same dimensionless space, making λ=1 a natural starting point.
-    if norm_jac:
+    # Jacobian scale factor — broadcasts against (N_k, n_params), baked in as a
+    # compile-time constant so XLA folds it into the graph with no runtime cost.
+    if jac_norm in ('rms_column', 'rms_kcolumn'):
+        # (n_params,) or (N_k, n_params); RMS(J_true) precomputed in train()
+        _jac_scale = 1.0 / jnp.asarray(jac_rms)
+    elif jac_norm == 'feat_std':
         # shape (N_k, 1) / (N_k, 1) * (n_params,) → (N_k, n_params)
         _jac_scale = param_std / feat_std[:, None]
     else:
@@ -208,6 +205,21 @@ def train(params_np, spectra_np, jacs_np, args):
     X_val, Y_val, J_val = params_jnp[~mask], targets_jnp[~mask], jacs_jnp[~mask]
     print(f"Train: {X_tr.shape[0]}  Val: {X_val.shape[0]}")
 
+    # Data-driven Jacobian scale for --jac-norm rms_*, computed from the
+    # TRAINING Jacobians only (no validation leakage). 'rms_column' -> RMS over
+    # (samples, k) per parameter, shape (n_params,); 'rms_kcolumn' -> RMS over
+    # samples per (k, parameter), shape (N_k, n_params). eps guards analytic-
+    # zero columns.
+    jac_rms = None
+    if args.jac_norm == 'rms_column':
+        jac_rms = jnp.sqrt(jnp.mean(J_tr ** 2, axis=(0, 1))) + 1e-30
+    elif args.jac_norm == 'rms_kcolumn':
+        jac_rms = jnp.sqrt(jnp.mean(J_tr ** 2, axis=0)) + 1e-30
+    if jac_rms is not None:
+        with np.printoptions(precision=3):
+            print(f"jac-norm={args.jac_norm}: column RMS(J_true) = "
+                  f"{np.array(jnp.sqrt(jnp.mean(J_tr ** 2, axis=(0, 1))))}")
+
     # Initialise network
     key, sk = random.split(key)
     weights, h_params = init_params(
@@ -218,7 +230,8 @@ def train(params_np, spectra_np, jacs_np, args):
     # Loss functions (normalization stats baked in as compile-time constants)
     loss_fn, losses_all_fn = make_sobolev_loss_fn(
         param_mean, param_std, feat_mean, feat_std,
-        args.loss, args.scalar_output_bias, args.sobolev_lambda, args.norm_jac,
+        args.loss, args.scalar_output_bias, args.sobolev_lambda, args.jac_norm,
+        jac_rms=jac_rms,
     )
     val_losses_all = jit(losses_all_fn)
 
@@ -397,11 +410,16 @@ def build_parser():
     p.add_argument("--no-joint-optimizer", dest="joint_optimizer", action="store_false",
                    help="Use two separate Adam states for weights and h_params (default: joint)")
     p.set_defaults(joint_optimizer=True)
-    p.add_argument("--norm-jac", dest="norm_jac", action="store_true",
-                   help="Compute derivative loss on normalised Jacobians "
-                        "J·param_std/feat_std (dimensionless, σ_P per σ_θ) "
-                        "instead of raw ∂log10P/∂θ (default: raw)")
-    p.set_defaults(norm_jac=False)
+    p.add_argument("--jac-norm",
+                   choices=["none", "feat_std", "rms_column", "rms_kcolumn"],
+                   default="none",
+                   help="Scale by which the derivative-loss residual is "
+                        "weighted. 'none': raw ∂log10P/∂θ. 'feat_std': "
+                        "J·param_std/feat_std (dimensionless, σ_P per σ_θ; "
+                        "depends on the LHS box). 'rms_column': J/RMS_col(J_true) "
+                        "(dimensionless, box-independent; one scale per "
+                        "parameter). 'rms_kcolumn': per (k, parameter) — "
+                        "over-weights Jacobian zero crossings.")
     p.add_argument("--scalar-output-bias", action="store_true")
     return p
 
@@ -443,7 +461,7 @@ def main():
           f"{jacs_np.shape[2]} params")
     print(f"  loss={args.loss}  log_transform={args.log_transform}  "
           f"n_hidden={args.n_hidden}  stages={len(args.learning_rates)}  "
-          f"λ={args.sobolev_lambda}  norm_jac={args.norm_jac}")
+          f"λ={args.sobolev_lambda}  jac_norm={args.jac_norm}")
 
     t0 = time.time()
     weights, h_params, norm_stats, history = train(params_np, spectra_np, jacs_np, args)

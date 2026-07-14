@@ -11,7 +11,7 @@
 module load 2024
 module load Python/3.12.3-GCCcore-13.3.0
 
-source /gpfs/home5/osavchenko/venvs/eb/bin/activate
+# source /gpfs/home5/osavchenko/venvs/eb/bin/activate
 
 export OMP_NUM_THREADS=18
 
