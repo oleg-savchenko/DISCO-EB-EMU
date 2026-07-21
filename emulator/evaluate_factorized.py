@@ -86,6 +86,7 @@ def load_model(path):
         norm_stats = {k: data[k] for k in
                       ('param_mean', 'param_std', 'feat_mean', 'feat_std',
                        'scalar_output_bias')}
+        norm_stats['reference'] = data.get('reference', 'primordial')
         return {
             'format':       'factorized_v1',
             'weights':      data['weights'],
@@ -169,6 +170,8 @@ def compute_emulator_jacs(model, params_np):
 
         _learned_idx = jnp.array(fac.LEARNED_IDX)
 
+        reference = ns.get('reference', 'primordial')
+
         def _log10p_single(x6):
             # x6 shape (6,) — differentiate through network + analytic part
             x4 = x6[_learned_idx]
@@ -178,7 +181,7 @@ def compute_emulator_jacs(model, params_np):
                 ns['feat_mean'],  ns['feat_std'],
                 x4, ns['scalar_output_bias'],
             )
-            return G + fac.analytic_part(x6, km)
+            return G + fac.analytic_part(x6, km, reference)
 
         jac_fn = jax.jit(vmap(jax.jacfwd(_log10p_single)))
         return np.array(jac_fn(jnp.asarray(params_np)))

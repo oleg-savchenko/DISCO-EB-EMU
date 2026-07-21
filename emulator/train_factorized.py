@@ -69,14 +69,69 @@ KP = 0.05                             # pivot scale [1/Mpc], as in utils.py
 LN10 = float(np.log(10.0))
 
 
-# ── Analytic part ─────────────────────────────────────────────────────────────
+# ── Analytic reference (subtracted from targets, re-added at inference) ────────
 
-def analytic_part(params6, k_modes):
-    """A(theta; k) = log10 of the primordial factor, exactly.
+def _eh_reference(params6, k_modes, include_growth=True):
+    """Matched Eisenstein-Hu reference log10 P_ref (transfer + analytic
+    primordial + h^3 units [+ growth]), from compare_eh_discoeb.eh_log10_pk_raw,
+    vmapped over the batch. Lazy import so the default 'primordial' path needs
+    no jax_cosmo. k_modes in h/Mpc. Returns (..., Nk).
+
+    The EH reference contains the SAME analytic primordial as DISCO-EB
+    (lnAs, n_s), so it cancels in the residual log10 P_true - P_ref: the learned
+    part is still a function of (omega_b, omega_cdm, h, z) only, and the exact
+    n_s/lnAs Jacobian columns are preserved (see analytic_jacobian_columns).
+
+    include_growth: see eh_log10_pk_raw docstring — set False (reference=
+    'eh_no_growth') to avoid starving the z-residual (growth is scale-
+    independent, gives 0% shape/k-structure benefit, but analytically explains
+    ~99% of z's FULL Jacobian, pushing what's left below the network's
+    value-loss gradient-fitting noise floor and making the z-Jacobian WORSE
+    than the primordial-only reference — measured ~3-7x, see
+    text_files/eh_reference_comparison.md).
+    """
+    import sys as _sys
+    _td = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'training_data')
+    if _td not in _sys.path:
+        _sys.path.insert(0, _td)
+    from compare_eh_discoeb import eh_log10_pk_raw
+    k = jnp.asarray(k_modes)
+    params6 = jnp.asarray(params6)
+    # eh_log10_pk_raw expects a single (6,) cosmology; support arbitrary
+    # leading (batch) dims like the primordial branch does, by flattening,
+    # vmapping once, and reshaping back.
+    lead_shape = params6.shape[:-1]
+    flat = params6.reshape((-1, params6.shape[-1]))
+    out = jax.vmap(lambda c: eh_log10_pk_raw(c, k, include_growth))(flat)
+    return out.reshape(lead_shape + (k.shape[0],))
+
+
+def analytic_part(params6, k_modes, reference="primordial"):
+    """Analytic log10 reference subtracted from the training targets.
+
+    reference='primordial' (default): A(theta; k) = the primordial factor only
+        (lnAs/ln10 - 10) + (n_s - 1) log10(h k / k_p)  — exact.
+    reference='eh': the matched Eisenstein-Hu reference (primordial + EH
+        transfer + growth + units). The network then learns the smaller,
+        BAO-localised correction R = log10 P_true - P_ref_EH. NOTE: measured to
+        make the z-Jacobian ~3-7x WORSE than 'primordial' (growth analytically
+        over-explains z, starving the learned residual's z-signal below the
+        network's fitting-noise floor) even though P(k) values and the other
+        Jacobian columns (omega_b/omega_cdm/h) improve. Prefer 'eh_no_growth'
+        unless you have Sobolev/derivative supervision on the residual.
+    reference='eh_no_growth': matched EH transfer only (no growth term) — same
+        omega_b/omega_cdm/h shape benefit as 'eh', but z's response is left
+        fully to the network (as in 'primordial'), avoiding the z-Jacobian
+        degradation. Recommended default for EH-referenced training.
 
     params6: (..., 6) full parameter vectors; k_modes: (Nk,) in h/Mpc.
-    Returns (..., Nk).
+    Returns (..., Nk). In ALL modes the result carries the identical primordial
+    dependence, so n_s/lnAs cancel in the residual and stay exact.
     """
+    if reference == "eh":
+        return _eh_reference(params6, k_modes, include_growth=True)
+    if reference == "eh_no_growth":
+        return _eh_reference(params6, k_modes, include_growth=False)
     params6 = jnp.asarray(params6)
     k = jnp.asarray(k_modes)
     h    = params6[..., 2:3]
@@ -114,7 +169,8 @@ def predict(weights, h_params, norm_stats, k_modes, params6_np, *,
                           norm_stats["feat_mean"],  norm_stats["feat_std"],
                           x, scalar_output_bias)
     )(x4)
-    log10P = G + analytic_part(params6, k_modes)
+    log10P = G + analytic_part(params6, k_modes,
+                               norm_stats.get("reference", "primordial"))
     return np.array(10.0 ** log10P)
 
 
@@ -129,7 +185,8 @@ def predict_log10(weights, h_params, norm_stats, k_modes, params6_np, *,
                           norm_stats["feat_mean"],  norm_stats["feat_std"],
                           x, scalar_output_bias)
     )(x4)
-    return G + analytic_part(params6, k_modes)
+    return G + analytic_part(params6, k_modes,
+                             norm_stats.get("reference", "primordial"))
 
 
 # ── Training ──────────────────────────────────────────────────────────────────
@@ -142,16 +199,17 @@ def train(params_np, spectra_np, k_modes, args):
     params6 = jnp.asarray(params_np, dtype=jnp.float64)
     log10P = jnp.asarray(np.log10(np.array(spectra_np, dtype=np.float64) + 1e-30))
 
-    # Subtract the exact analytic part; learn only the residual
-    A = analytic_part(params6, k_modes)
+    # Subtract the analytic reference; learn only the residual
+    A = analytic_part(params6, k_modes, args.reference)
     targets = log10P - A
     inputs = params6[:, LEARNED_IDX]
 
     # Diagnostic: how much target variance the factorization removed
     std_before = float(jnp.mean(jnp.std(log10P, axis=0)))
     std_after  = float(jnp.mean(jnp.std(targets, axis=0)))
-    print(f"Mean per-k target std: {std_before:.4f} (raw log10 P) → "
-          f"{std_after:.4f} (residual)  [{std_before / std_after:.2f}× reduction]")
+    print(f"reference={args.reference}: mean per-k target std "
+          f"{std_before:.4f} (raw log10 P) → {std_after:.4f} (residual)  "
+          f"[{std_before / std_after:.2f}× reduction]")
 
     param_mean = jnp.mean(inputs, axis=0)
     param_std  = jnp.std(inputs,  axis=0)
@@ -211,6 +269,7 @@ def train(params_np, spectra_np, k_modes, args):
     norm_stats = {
         "param_mean": param_mean, "param_std": param_std,
         "feat_mean":  feat_mean,  "feat_std":  feat_std,
+        "reference":  args.reference,
     }
 
     history  = {'train_loss': [], 'val_loss': [], 'lr': []}
@@ -260,7 +319,7 @@ def train(params_np, spectra_np, k_modes, args):
         val_preds_lin = predict(weights, h_params, norm_stats, k_modes,
                                 np.array(P6_val),
                                 scalar_output_bias=args.scalar_output_bias)
-        Y_val_lin = 10.0 ** np.array(Y_val + analytic_part(P6_val, k_modes))
+        Y_val_lin = 10.0 ** np.array(Y_val + analytic_part(P6_val, k_modes, args.reference))
         r2 = r2_score(Y_val_lin, val_preds_lin)
         frac = np.abs(val_preds_lin / Y_val_lin - 1.0)
         print(f"  val_loss={best_val:.6f}  R²={r2:.6f}  "
@@ -289,6 +348,7 @@ def save_model(weights, h_params, norm_stats, k_modes, filename):
         "param_names_learned": PARAM_NAMES_LEARNED,
         "k_modes": np.asarray(k_modes),
         "k_p": KP,
+        "reference": norm_stats.get("reference", "primordial"),
         "log_transform": True,   # always; the factorization is additive in log space
     }
     path = filename if filename.endswith(".pkl") else filename + ".pkl"
@@ -308,6 +368,7 @@ def load_model(filename):
     norm_stats = {k: data[k] for k in
                   ("param_mean", "param_std", "feat_mean", "feat_std",
                    "scalar_output_bias")}
+    norm_stats["reference"] = data.get("reference", "primordial")
     return data["weights"], data["h_params"], norm_stats, data["k_modes"]
 
 
@@ -324,6 +385,19 @@ def build_parser():
     p.add_argument("--test-data", default=None,
                    help="Optional independent test .npz for final metrics")
     p.add_argument("--output", default="./emulator/runs/model_factorized.pkl")
+    p.add_argument("--reference",
+                   choices=["primordial", "eh", "eh_no_growth"], default="primordial",
+                   help="Analytic part subtracted before learning. 'primordial': "
+                        "n_s/A_s factor only (default). 'eh': matched "
+                        "Eisenstein-Hu reference (primordial + transfer + growth) "
+                        "— improves P(k) and omega_b/omega_cdm/h Jacobians but "
+                        "makes the z-Jacobian ~3-7x WORSE (growth over-explains "
+                        "z's gradient, starving the learned residual below the "
+                        "network's fitting-noise floor). 'eh_no_growth': same "
+                        "transfer benefit, z left to the network as in "
+                        "'primordial' — avoids the z-Jacobian regression; "
+                        "RECOMMENDED over 'eh'. n_s/A_s Jacobians stay exact in "
+                        "all three. See text_files/eh_reference_comparison.md.")
     p.add_argument("--n-hidden", type=int, nargs="+", default=[512, 512, 512], metavar="N")
     p.add_argument("--learning-rates", type=float, nargs="+",
                    default=[1e-2, 1e-3, 1e-4, 1e-5, 1e-6], metavar="LR")
@@ -369,8 +443,8 @@ def main():
         spectra_np = spectra_np[:args.n_train]
         print(f"  subsetting to first {args.n_train} samples")
     print(f"  {params_np.shape[0]} cosmologies × {k_modes.shape[0]} k-modes")
-    print(f"  factorized: learning G({', '.join(PARAM_NAMES_LEARNED)}); "
-          f"n_s/lnAs analytic")
+    print(f"  reference={args.reference}: learning residual over "
+          f"({', '.join(PARAM_NAMES_LEARNED)}); n_s/lnAs analytic (exact)")
 
     t0 = time.time()
     weights, h_params, norm_stats, history = train(params_np, spectra_np, k_modes, args)
