@@ -370,6 +370,115 @@ def plot_sobolev_training_curves(
     print(f"Loss history (Sobolev) → {csv_path}")
 
 
+def plot_full_sobolev_training_curves(
+    history,
+    save_path,
+    train_time_seconds=None,
+    title='',
+):
+    """Plot total / function / θ-derivative / k-derivative loss + LR schedule
+    for combined (θ-Jacobian + k-derivative) Sobolev training.
+
+    Parameters
+    ----------
+    history : dict
+        Per-epoch lists. Required keys: ``train_loss``, ``val_loss``,
+        ``train_loss_fn``, ``val_loss_fn``, ``train_loss_theta_deriv``,
+        ``val_loss_theta_deriv``, ``train_loss_kderiv``, ``val_loss_kderiv``.
+        Optional: ``lr``.
+    save_path : str
+        Full path where the figure will be saved.
+    train_time_seconds : float, optional
+        Total wall-clock training time — annotated on the total-loss panel.
+    title : str
+        Figure suptitle.
+    """
+    train_loss             = np.asarray(history.get('train_loss',             []), dtype=float)
+    val_loss               = np.asarray(history.get('val_loss',               []), dtype=float)
+    train_loss_fn          = np.asarray(history.get('train_loss_fn',          []), dtype=float)
+    val_loss_fn            = np.asarray(history.get('val_loss_fn',            []), dtype=float)
+    train_loss_theta_deriv = np.asarray(history.get('train_loss_theta_deriv', []), dtype=float)
+    val_loss_theta_deriv   = np.asarray(history.get('val_loss_theta_deriv',   []), dtype=float)
+    train_loss_kderiv      = np.asarray(history.get('train_loss_kderiv',      []), dtype=float)
+    val_loss_kderiv        = np.asarray(history.get('val_loss_kderiv',        []), dtype=float)
+    lr                     = np.asarray(history.get('lr',                    []), dtype=float)
+
+    if train_loss.size == 0:
+        print(f"plot_full_sobolev_training_curves: history empty — skipping {save_path}")
+        return
+
+    fig, axes = plt.subplots(2, 3, figsize=(16, 8), constrained_layout=True)
+    ax_total, ax_fn, ax_theta, ax_kderiv, ax_lr, ax_off = axes.flatten()
+
+    def _plot_pair(ax, tr, va, ylabel, label_suffix=''):
+        ep = np.arange(1, len(tr) + 1)
+        ax.plot(ep, tr, label=f'Train{label_suffix}', linewidth=1.5)
+        ax.plot(ep, va, label=f'Val{label_suffix}',   linewidth=1.5, linestyle='--')
+        if va.size:
+            best = int(np.argmin(va))
+            ax.scatter(ep[best], va[best], marker='*', s=140, color='goldenrod', zorder=10,
+                       label=f'Best: {va[best]:.4f} (ep {ep[best]})')
+        ax.set_xlabel('Epoch')
+        ax.set_ylabel(ylabel)
+        ax.legend(loc='best', fontsize=8)
+        ax.grid(alpha=0.15)
+
+    _plot_pair(ax_total,  train_loss,             val_loss,             'Total loss')
+    _plot_pair(ax_fn,     train_loss_fn,          val_loss_fn,          'L_fn')
+    _plot_pair(ax_theta,  train_loss_theta_deriv, val_loss_theta_deriv, 'λ_θ·L_theta_deriv')
+    _plot_pair(ax_kderiv, train_loss_kderiv,      val_loss_kderiv,      'λ_k·L_kderiv')
+
+    ax_total.set_title('Total loss  (L_fn + λ_θ·L_theta_deriv + λ_k·L_kderiv)')
+    ax_fn.set_title('Function loss  L_fn')
+    ax_theta.set_title('θ-Jacobian derivative loss')
+    ax_kderiv.set_title('k-derivative loss')
+
+    if train_time_seconds is not None:
+        ax_total.text(0.99, 0.98, f"Train time: {_format_duration(train_time_seconds)}",
+                      transform=ax_total.transAxes, fontsize=8,
+                      ha='right', va='top',
+                      bbox=dict(boxstyle='round,pad=0.3', facecolor='white',
+                                edgecolor='#bbbbbb', alpha=0.85))
+
+    # LR panel
+    if lr.size > 0:
+        ax_lr.plot(np.arange(1, len(lr) + 1), lr, marker='o', markersize=3, linewidth=1.4)
+        ax_lr.set_yscale('log')
+    ax_lr.set_xlabel('Epoch')
+    ax_lr.set_ylabel('Learning rate')
+    ax_lr.grid(alpha=0.15, which='both')
+    ax_lr.set_title('LR schedule')
+
+    ax_off.axis('off')
+
+    if title:
+        fig.suptitle(title, fontsize=11)
+    fig.savefig(save_path, bbox_inches='tight', dpi=120)
+    plt.close(fig)
+    print(f"Full Sobolev training curves → {save_path}")
+
+    # Save CSV with all loss columns
+    csv_path = os.path.splitext(save_path)[0] + '_history.csv'
+    n = len(train_loss)
+    cols = {
+        'train_loss':             train_loss,
+        'val_loss':               val_loss,
+        'train_loss_fn':          train_loss_fn          if train_loss_fn.size          == n else np.full(n, np.nan),
+        'val_loss_fn':            val_loss_fn            if val_loss_fn.size            == n else np.full(n, np.nan),
+        'train_loss_theta_deriv': train_loss_theta_deriv if train_loss_theta_deriv.size == n else np.full(n, np.nan),
+        'val_loss_theta_deriv':   val_loss_theta_deriv   if val_loss_theta_deriv.size   == n else np.full(n, np.nan),
+        'train_loss_kderiv':      train_loss_kderiv      if train_loss_kderiv.size      == n else np.full(n, np.nan),
+        'val_loss_kderiv':        val_loss_kderiv        if val_loss_kderiv.size        == n else np.full(n, np.nan),
+        'lr':                     lr                     if lr.size                     == n else np.full(n, np.nan),
+    }
+    with open(csv_path, 'w') as f:
+        f.write('epoch,' + ','.join(cols.keys()) + '\n')
+        for i in range(n):
+            vals = ','.join(str(v[i]) for v in cols.values())
+            f.write(f'{i+1},{vals}\n')
+    print(f"Loss history (Full Sobolev) → {csv_path}")
+
+
 def compute_deriv_metrics(true_jacs, pred_jacs, param_names):
     """Compute derivative accuracy metrics.
 
@@ -425,6 +534,11 @@ def compute_deriv_metrics(true_jacs, pred_jacs, param_names):
     }
 
 
+def _get_colors(n):
+    """n visually distinct colors, cycling the tab10 palette beyond 10 models."""
+    return [plt.cm.tab10.colors[i % 10] for i in range(n)]
+
+
 def plot_deriv_comparison(k, true_jacs, pred_jacs_list, labels, param_names, output=None):
     """2×3 subplot grid: relative error of ∂log10P/∂θ per parameter.
 
@@ -440,7 +554,7 @@ def plot_deriv_comparison(k, true_jacs, pred_jacs_list, labels, param_names, out
     param_names : list of str  (length 6)
     output : str, optional
     """
-    COLORS = ['#2196F3', '#FF5722', '#4CAF50', '#9C27B0', '#FF9800']
+    COLORS = _get_colors(len(pred_jacs_list))
     eps = 1e-10
     n_params = len(param_names)
     fig, axes = plt.subplots(2, 3, figsize=(14, 8), constrained_layout=True)
@@ -479,7 +593,7 @@ def plot_deriv_comparison(k, true_jacs, pred_jacs_list, labels, param_names, out
 
 def plot_jac_summary(deriv_metrics_list, labels, param_names, output=None):
     """Bar chart of Jacobian RMS error per cosmological parameter, one bar per model."""
-    COLORS = ['#2196F3', '#FF5722', '#4CAF50', '#9C27B0', '#FF9800']
+    COLORS = _get_colors(len(labels))
 
     n_params = len(param_names)
     n_mod    = len(labels)
@@ -541,7 +655,7 @@ def plot_pk_rms(k, log_truth, log_preds_list, labels, output=None, n_show=200):
     over k shown in the legend.
     """
     from matplotlib.lines import Line2D
-    COLORS = ['#2196F3', '#FF5722', '#4CAF50', '#9C27B0', '#FF9800']
+    COLORS = _get_colors(len(log_preds_list))
 
     rng = np.random.default_rng(0)
     N   = len(log_truth)
@@ -617,7 +731,7 @@ def plot_jac_rms(k, true_jacs, pred_jacs_list, labels, param_names,
     with the mean ratio over k shown in the legend.
     """
     from matplotlib.lines import Line2D
-    COLORS = ['#2196F3', '#FF5722', '#4CAF50', '#9C27B0', '#FF9800']
+    COLORS = _get_colors(len(pred_jacs_list))
 
     rng = np.random.default_rng(0)
     N   = true_jacs.shape[0]
