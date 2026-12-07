@@ -20,7 +20,7 @@
 # making each step ~6× more expensive than standard training.
 # Reduce --batch-sizes if GPU memory is insufficient.
 #
-# EXAMPLES (run from /gpfs/home5/osavchenko/EB-DISCO-EMU):
+# EXAMPLES (run from /cfs/home/olsa2593/EB-DISCO-EMU):
 #
 #   # Default run: λ=1.0, 3×512, standard schedule
 #   sbatch emulator/EH/gpu_job_train_sobolev.sh
@@ -39,20 +39,23 @@
 #
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
-#SBATCH --cpus-per-task=18
-#SBATCH --gpus=1
-#SBATCH --partition=gpu_a100
+#SBATCH --cpus-per-task=8
+#SBATCH --gres=gpu:1
+#SBATCH --partition=ampere
+#SBATCH --account=cops
 #SBATCH --time=00:30:00
-#SBATCH --output=/gpfs/home5/osavchenko/EB-DISCO-EMU/job_outputs/%x-%j-%N_slurm.out
-#SBATCH --error=/gpfs/home5/osavchenko/EB-DISCO-EMU/job_outputs/R-%x.%j.err
+#SBATCH --output=/cfs/home/olsa2593/EB-DISCO-EMU/job_outputs/%x-%j-%N_slurm.out
+#SBATCH --error=/cfs/home/olsa2593/EB-DISCO-EMU/job_outputs/R-%x.%j.err
 
-module load 2024
-module load Python/3.12.3-GCCcore-13.3.0
+# Sol: host glibc is too old for JAX, so Python runs in the Ubuntu 22.04 container
+# (~/bin/crun) with the env built by sol/setup_env_sol.sh. No srun: Sol nodes are shared
+# (select/linear) and a bare srun would start several copies.
+PY="$HOME/bin/crun -e discoeb python"
 
-export OMP_NUM_THREADS=18
+export OMP_NUM_THREADS=8
 
-mkdir -p /gpfs/home5/osavchenko/EB-DISCO-EMU/job_outputs
-mkdir -p /gpfs/home5/osavchenko/EB-DISCO-EMU/emulator/EH/runs
+mkdir -p /cfs/home/olsa2593/EB-DISCO-EMU/job_outputs
+mkdir -p /cfs/home/olsa2593/EB-DISCO-EMU/emulator/EH/runs
 
-cd /gpfs/home5/osavchenko/EB-DISCO-EMU
-srun python3 emulator/train_sobolev.py "$@"
+cd /cfs/home/olsa2593/EB-DISCO-EMU
+$PY emulator/train_sobolev.py "$@"

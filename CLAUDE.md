@@ -6,129 +6,191 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 **DISCO-EB** is a differentiable linear Einstein-Boltzmann (EB) solver implemented in JAX. It is part of the DISCO-DJ framework (DIfferentiable Simulations for COsmology, Done with Jax). The solver computes cosmological perturbations and matter power spectra in a fully autodifferentiable manner.
 
-The long-term goal of this fork is to build and optimise a neural network **emulator** for DISCO-EB that exploits its differentiability. A fast, differentiable emulator enables:
-- Rapid P(k) evaluation as a drop-in replacement for the full solver in downstream inference
-- Gradient-based cosmological parameter inference (HMC, variational inference) where gradients flow through the emulator
-- Fisher matrix forecasts via `jax.jacfwd` through the emulator
-- Sobolev (derivative-matching) training, where DISCO-EB's autodiff-computed ∂P(k)/∂θ supervise the emulator's own gradients — making the emulator accurate both in function value and in gradient space
+This fork builds a neural-network **emulator** for DISCO-EB that uses the solver's differentiability. The emulator is trained with **Sobolev (derivative-matching) training**: Jacobians ∂log P(k)/∂θ computed with autodiff through DISCO-EB supervise the emulator's own gradients. As a result, the emulator is accurate in both P(k) and ∂P/∂θ.
 
-Key DISCO-EB capabilities used by the emulator pipeline:
-- Standard LCDM with Quintessence dark energy (w0, wa) and massive neutrinos (one species)
-- Batched perturbation solving for throughput on GPU
-- `jax.grad` / `jax.jacfwd` through the full solver for derivative training data
+The emulator is meant for:
+- fast P(k) as a drop-in replacement for the solver;
+- gradient-based inference (HMC, VI);
+- Fisher forecasts via `jax.jacfwd` through the emulator.
 
-## Installation
+**History.** See `emulator/CHRONOLOGY.md` for the dated history of all experiments (Jun–Jul 2026) and the best-model progression. Detailed research notes live in `text_files/` (gitignored, local only).
+
+## Environment (Sol cluster, fysik.su.se)
+
+The repo moved from Snellius to Sol in Dec 2026. Sol's host OS is CentOS 7 (glibc 2.17), which is too old for JAX. **All Python must run inside the Ubuntu 22.04 Singularity container via `~/bin/crun`.** The login node's `python3` is 3.6 and cannot be used.
+
+- **Env:** `/cfs/data/olsa2593/envs/discoeb` (uv venv), built by `sol/setup_env_sol.sh`.
+  - JAX 0.9.0.1 + CUDA 12, diffrax 0.7.0, equinox, optax 0.2.8, numpy 2.2.4, scipy 1.13.1, jax_cosmo 0.1.0, pytest.
+  - These are pinned to the `jaxemu` env via `sol/constraints_jaxemu.txt`, so uv hardlinks the files from its cache and the env costs almost no extra disk.
+  - `setuptools<81` is pinned on purpose: jax_cosmo 0.1.0 imports `pkg_resources`.
+  - This repo is installed **editable**, so `import discoeb` resolves to `./src/discoeb`.
+- **Running:**
+  ```bash
+  ~/bin/crun -e discoeb python emulator/train.py --help    # login node (CPU only)
+  ~/bin/crun -e discoeb python -c "import discoeb; print(discoeb.__file__)"   # → .../EB-DISCO-EMU/src/discoeb/__init__.py
+  ```
+  On the login node JAX prints a CUDA `cuInit` error and falls back to CPU. That is expected; CPU is fine for evaluation and small checks.
+- **Rebuilding:** `rm -rf /cfs/data/olsa2593/envs/discoeb && bash sol/setup_env_sol.sh`
+- **Data:** the large `.npz` files in `emulator/training_data/` are symlinks into `/cfs/data/olsa2593/EB-DISCO-EMU/emulator/training_data/`. `*.npz`, `*.pkl`, `runs/`, `job_outputs/` and `text_files/` are gitignored.
+
+## HPC execution (SLURM on Sol)
+
+All `gpu_job_*.sh` scripts are ported to Sol. Each one:
+- uses `--partition=ampere --account=cops --gres=gpu:1 --cpus-per-task=8`;
+- launches Python as `PY="$HOME/bin/crun -e discoeb python"`;
+- forwards CLI arguments to the Python script via `"$@"`;
+- writes logs to `job_outputs/`.
 
 ```bash
-source /gpfs/home5/osavchenko/venvs/eb/bin/activate
-pip install -e '.[dev]'
-# Verify the venv uses the local checkout, not the installed 0.1.0 from site-packages:
-python -c "import discoeb; print(discoeb.__file__)"
-# Should print .../EB-DISCO-EMU/src/discoeb/__init__.py
+sbatch emulator/gpu_job_train_sobolev.sh --output emulator/runs/model_x.pkl
+squeue -u $USER
 ```
 
-The venv at `/gpfs/home5/osavchenko/venvs/eb` must be pinned to the local source. `src/discoeb/perturbations.py` has been modified (3-return `evolve_perturbations`); the installed 0.1.0 copy will crash on import.
+Sol gotchas:
+- **Partition:** use `ampere` (c05n01, 8× A100, 48 CPUs, shared). `amper2` is reserved for another group.
+- **Slurm 18.08:** request GPUs with `--gres=gpu:1`, not `--gpus`.
+- **Never use a bare `srun`** inside a batch script. Nodes are shared (select/linear), so `srun` launches several copies. Call `$PY` directly.
+- **Stale script:** `gpu_job.sh` at the repo root calls the non-existent `emulator/data_generation.py`. Use `emulator/training_data/gpu_job_generate.sh` instead.
+- **Jupyter:** `emulator/my_gpu_jupyter_job.sh` needs jupyter, which is not installed in the `discoeb` env.
+
+GPU throughput on Sol matches Snellius: about 116 s to compile, then about 44 s per batch of 32 cosmologies × 420 k.
 
 ## Testing
 
 ```bash
-pytest                          # all tests
-pytest tests/test_background.py # single file
-pytest --benchmark-enable       # include benchmarks
+~/bin/crun -e discoeb pytest                          # all tests (GPU recommended)
+~/bin/crun -e discoeb pytest tests/test_background.py # single file
 ```
 
-Tests validate against CLASS output and a stored v0.1.0 baseline. Run on GPU.
-
-## HPC execution
-
-```bash
-module load 2024
-module load Python/3.12.3-GCCcore-13.3.0
-```
-
-SLURM job scripts: `gpu_job.sh` (solver), `emulator/gpu_job_train.sh` (training), `emulator/gpu_job_evaluate.sh` (evaluation). All forward CLI arguments to the underlying Python script via `"$@"`.
-
-**Venv vs module load:** The `eb` venv is only needed when running scripts interactively on the login node. All scripts (including ones that import `discoeb`) work without the venv when submitted via `sbatch`, because `module load Python/3.12.3-GCCcore-13.3.0` provides a Python that has `discoeb` registered via its editable install. Running `python3` directly on the login node uses a different Python without `discoeb`.
+Tests validate against CLASS output and a stored v0.1.0 baseline:
+- `test_background.py` checks xe, χ and H to about 1%.
+- `test_perturbations.py` checks P(k) over 512 k in [1e-5, 1e2] Mpc⁻¹.
 
 ## Architecture
 
-### Core Physics Pipeline
+### Core physics (`src/discoeb/`)
 
-1. **`background.py`** — Integrates conformal time ODE; returns spline interpolators for H(a), χ(a), xe(a). Entry point: `evolve_background()`.
+1. **`background.py`**: integrates the conformal-time ODE and returns splines for H(a), χ(a) and xe(a). Entry point: `evolve_background()`.
+2. **`thermodynamics_recfast.py`**: JAX port of Recfast 1.5, called from `evolve_background()`.
+3. **`perturbations.py`**: synchronous-gauge perturbation solver.
+   - `evolve_perturbations(param, aexp_out, kmodes=...)` returns `(y, kmodes, param)`. **This is a local modification:** it accepts an explicit `kmodes` array and returns 3 values.
+   - `get_power(k, y, idx, param)` extracts P(k). `idx=4` is δ_m.
+4. **`cosmo.py`**: neutrino momentum bins, neutrino background, angular diameter distance.
 
-2. **`thermodynamics_recfast.py`** — JAX port of Recfast 1.5; computes ionisation fraction xe(a). Called from `evolve_background()`.
+Numerics:
+- **`spline_interpolation.py`**: cubic spline registered as a JAX PyTree.
+- **`ode_integrators_stiff.py`**: Rodas5 / GRKT4 on Diffrax. The equations are stiff; update the Jacobian if the equations change.
+- **`util.py`**: quadrature and gamma-function helpers.
 
-3. **`perturbations.py`** — Core perturbation solver in synchronous gauge. Entry points:
-   - `evolve_perturbations(param, kmodes, aexp_out)` — returns `(y, kmodes, param_bg)` (3-tuple; local modification)
-   - `get_power(k, y, idx, param)` — extracts matter P(k) from the ODE output
+### Emulator setup shared by all variants (`emulator/`)
 
-4. **`cosmo.py`** — Neutrino momentum binning, background neutrino state, angular diameter distance.
+- **Inputs:** 6 parameters `[ω_b, ω_cdm, h, n_s, ln10¹⁰A_s, z]` (`utils.COSMO_PARAM_NAMES`).
+- **Fixed in the solver call** (`utils._compute_matter_power_impl`): w0 = −0.99, wa = 0, m_ν = 0.06 eV (one massive species), Ωk = 0.
+- **LHS bounds** (`utils.DEFAULT_BOUNDS`):
 
-### Numerical Infrastructure
+  | ω_b | ω_cdm | h | n_s | lnAs | z |
+  |---|---|---|---|---|---|
+  | 0.01865–0.02625 | 0.05–0.255 | 0.64–0.82 | 0.84–1.1 | 1.61–3.91 | 0–5 |
+- **k-grid:** 420 log-spaced points in [1e-5, 10] h/Mpc. Solver settings: rtol = atol = 1e-4.
+- **Network:** CosmoPower-style MLP, 3×512, with learnable activation f(x) = (β + σ(αx)(1−β))·x. Inputs and outputs are standardised.
+- **Training schedule:** 5-stage Adam, lr 1e-2 → 1e-6, batch 1024, patience 100 per stage, RMSE loss, float64. `train.py` now **defaults to the joint optimizer** (one Adam for weights and activations); `--no-joint-optimizer` gives the legacy two-optimizer behaviour.
+- **Always train on log10 P(k).** Legacy linear-P(k) training gave max errors of 1000% or more. See `emulator/jax_nn.py`'s docstring for the three bugs fixed relative to `jax_nn_legacy.py`.
 
-- **`spline_interpolation.py`** — Natural cubic spline registered as a JAX PyTree (Thomas algorithm). Passes transparently through JIT/vmap.
-- **`ode_integrators_stiff.py`** — Rosenbrock (Rodas5) and GRKT4 integrators on Diffrax. Required because the perturbation equations are stiff; the Jacobian must be updated if equations change.
-- **`util.py`** — Gauss-Laguerre quadrature, Lanczos gamma for neutrino integrals.
+### Data generation (`emulator/training_data/`)
 
-### Emulator (`emulator/`)
+- **Datasets** (all have keys `cosmo_params_samples` (N,6), `k_modes` (420,), `power_spectra` (N,420) and `dlogPk_dtheta` (N,420,6)):
 
-**Training data generation**
-- `training_data/generate_training_data.py` — Latin Hypercube Sampling over 6 cosmological parameters, batched DISCO-EB evaluation, saves `.npz`. Default: 10k cosmologies, 420 k-modes in [1e-5, 10] h/Mpc.
-- `training_data/benchmark_batch_size.py` — Sweeps vmap batch sizes to find peak GPU throughput before a large generation run.
-- Current datasets: `training_data_10k.npz` (training), `training_data_disco_eb_custom_k.npz` (4k independent test set).
+  | File | Use |
+  |---|---|
+  | `training_data_10k.npz` | Training set (LHS seed 42, N = 10k) |
+  | `training_data_disco_eb_custom_k.npz` | **Independent 4k test set** |
+  | `training_data_10k_fast_jac.npz` | Same 10k cosmologies, Jacobians from the fast V7 method |
 
-**Model architecture (CosmoPower-JAX style)**
-- Feed-forward network with learnable activations: f(x, α, β) = (β + σ(αx)(1−β)) · x
-- Inputs: 6 cosmological parameters [ω_b, ω_cdm, h, n_s, ln10¹⁰A_s, z], normalised to zero mean / unit variance
-- Outputs: log10(P(k)) on a fixed 420-point k-grid, denormalised by feat_mean/feat_std
-- Default architecture: 3 × 512 hidden layers; 5-stage LR annealing 1e-2 → 1e-6; patience 100 per stage
-- **Must train in log10(P(k)) space** — raw linear P(k) concentrates the loss on large scales and gives O(10%) relative errors at high k; log-space training gives <0.1% at p95
+  The training and test sets use the same seed but different N, so they don't overlap.
+- **Scripts:**
+  - `generate_training_data.py`: LHS + batched DISCO-EB P(k).
+  - `generate_jacobians.py`: `jit(vmap(jacfwd(log10 P)))` through the solver, about 0.13 Jacobians/s. Works in checkpointed slices.
+  - **`generate_jacobians_fast.py`**: production V7 method, about 3.2× faster, about 6.6 h for 10k. It uses `prototype_fast_jacobians.make_jac_3lane`:
+    - Only ω_b, ω_cdm and h tangents go through the ODE, sharing the Rosenbrock LU with iterative refinement.
+    - The n_s, A_s and z columns are analytic.
+    - Never use the `stop_gradient(W)` shortcut: it is 15–26% biased.
+  - `prototype_extended_params.py`: the fast tricks also work with w0, wa and m_ν (3.6×).
+  - `compare_eh_discoeb.py`: builds the DISCO-EB-matched Eisenstein–Hu reference.
+  - `benchmark_*.py`: batch-size, Jacobian and projection throughput benchmarks.
+- `emulator/EH/`: a sandbox on cheap jax_cosmo Eisenstein–Hu data, with parameters `[ω_b, ω_cdm, h, n_s, σ8, z]`. It was used to prototype Sobolev training.
 
-**Scripts**
-- `train.py` — Clean, flag-driven training script. `--log-transform` is on by default. Saves `.pkl` containing weights, normalisation stats, k-modes, and `log_transform` flag. The `predict()` function always returns linear P(k), inverting the transform automatically.
-- `run_jax_nn.py` — Launcher for `jax_nn.py` (the original-style training function). Both scripts produce the same pkl format and use the same `evaluate.py`.
-- `evaluate.py` — Model-agnostic evaluation: loads one or more `.pkl` files, runs inference, plots fractional error bands, 1−R²(k) per k-mode, and a summary bar chart with per-bar value labels.
-- `utils.py` — Shared data generation utilities (`compute_matter_power_batched`, `generate_lhs_samples`, `plot_training_curves` with CSV loss history export).
+### Training scripts
 
-**pkl format versioning**
-- 12-element pkl: train.py with `scalar_output_bias` flag
-- 11-element pkl: train.py without the flag (older saves)
-- 13-element pkl: jax_nn.py format (`log_transform` is not stored; evaluate.py hardcodes `True`)
+| Script | Target and loss |
+|---|---|
+| `train.py` | log10 P, value loss only (baseline) |
+| `train_sobolev.py` | + λ·RMSE(J_pred − J_true), `--jac-norm none` (default; best). The `feat_std` / `rms_column` / `rms_kcolumn` options were all worse for ω_b |
+| `train_factorized.py` | log10 P = analytic reference A(θ) + MLP(ω_b, ω_cdm, h, z). `--reference primordial` (default), `eh` or `eh_no_growth`. The n_s and A_s gradients are exact |
+| `train_factorized_sobolev.py` | Factorized + Sobolev on the residual Jacobian. **Its default `--reference eh` is not the best: pass `--reference primordial`** |
+| `train_k_sobolev.py` | + λ_k·RMSE of the finite-difference d log P / d log k (best: λ_k = 0.3, order 2). Doesn't help θ-gradients |
+| `train_full_sobolev.py` | θ- and k-Sobolev combined. The k-term's gain is within seed scatter |
+| `jax_nn.py` / `run_jax_nn.py` | Original-style trainer (bugs fixed). `jax_nn_legacy.py` is the untouched original |
+| `train_cpj.py` | CosmoPower-JAX class on dummy data. A dead end, with a suspected log/linear loss mismatch |
 
-**Current best model**
-`emulator/runs/model_train_log_42.pkl` — train.py, seed 42, log-transform, 3×512. Median fractional error 0.019%, p95 0.088%, max 2.7% (outlier cosmology).
+### Evaluation
 
-**Reference: old notebooks**
-`emulator/old_scripts/` contains earlier Sobolev training experiments from the old repo (`jax_nn_sobolev.py`, `jax_nn_sobolev2.py`, Jupyter notebooks). These explored matching ∂P(k)/∂θ as an auxiliary training signal. They are reference material, not production code.
+- **`evaluate_factorized.py`** reads every pkl format: train.py 11/12-tuples, jax_nn 13-tuples and the `factorized_v1` dict. Use it for any comparison:
+  ```bash
+  sbatch emulator/gpu_job_evaluate_factorized.sh --models A.pkl B.pkl --labels a b --output-dir emulator/runs/eval_x
+  ```
+- **Outputs:**
+  - `eval_summary.csv`: P(k) metrics. Use `median_abs_frac`, `p95_abs_frac`, `max_abs_frac` and `rms_frac`; ignore `r2_overall` and `rmse`.
+  - `eval_deriv_summary.csv`: per-parameter Jacobian relative errors.
+  - `eval_per_k.csv` and plots.
+- **Jacobian relative errors blow up where J_true crosses zero.** The R² of the ln A_s column is meaningless for learned models, because J_true is a constant 1/ln 10. For gradient rankings, use `rescore_clean_metric.py` (RMS(J_pred − J_true)/RMS(J_true) per column).
+- `evaluate.py` and `evaluate_sobolev.py` are older and don't load `factorized_v1`.
+- `hessian_check.py` found Hessian supervision unnecessary for 6 parameters.
 
-### Tests (`tests/`)
+### pkl formats
 
-- `test_background.py` — Validates xe, χ, H against v0.1.0 baseline; tolerance ~1%
-- `test_perturbations.py` — Validates P(k) against CLASS output over 512 k-modes in [1e-5, 1e2] Mpc⁻¹
+| Format | Produced by |
+|---|---|
+| 12-tuple | `train.py` / `train_sobolev.py` / `train_k_sobolev.py` / `train_full_sobolev.py` (with the `scalar_output_bias` flag) |
+| 11-tuple | Older `train.py` saves |
+| 13-tuple | `jax_nn.py` (`log_transform` not stored; evaluators assume `True`) |
+| dict with `format="factorized_v1"` | `train_factorized*.py`. Keys: weights, h_params, norm stats, `learned_idx`, `reference`, `k_modes`, `k_p` and, for Sobolev runs, `sobolev_lambda` and `jac_norm` |
 
-## Key Technical Notes
+## Current state of results (4k test set, fractional |ΔP/P|)
 
-**JAX version compatibility:** `jnp.trapz` was removed in newer JAX; code uses `jax.scipy.integrate.trapezoid` with a fallback. Watch for similar deprecations.
+| Model | median | p95 | max |
+|---|---|---|---|
+| `runs/model_discoeb_joint.pkl` (value only) | 1.8e-4 | 9.2e-4 | 2.1% |
+| `runs/model_sobolev_discoeb_joint.pkl` (joint Sobolev) | 8.1e-5 | 3.1e-4 | 0.19% |
+| **`runs/model_factorized_sobolev_primordial.pkl`** | **7.6e-5** | **2.9e-4** | **0.19%** |
+| `runs/full_sobolev_klam_sweep/model_full_sobolev_kl0.05.pkl` | 7.2e-5 | 2.9e-4 | 0.22% |
 
-**Batching pattern:** `evolve_perturbations_batched` uses `jax.vmap` over k-modes. For JIT-compiled runs, pass a fixed-size k-array.
+- **Sobolev vs value-only:** clearly better, about 2–3× on median and p95, about 10× on max error, and about 20× on the ω_b gradient.
+- **Among the Sobolev variants:** the differences are smaller than the **20–30% seed-to-seed scatter** (`runs/eval_full_sobolev_seed_check`). Claim a winner only with multi-seed runs.
+- **Default choice:** `model_factorized_sobolev_primordial.pkl`. It is tied on P(k), has the lowest max and rms error, and its n_s and A_s gradients are exact by construction.
+- **The EH reference** was *worse* than the primordial reference at N = 10k, contrary to `text_files/eh_reference_comparison.md`.
+- **Error floor:** there is a shared floor of about 0.017%. The notes attribute it to solver noise at rtol = 1e-4, not to training-set size, so **scaling to 50k is unlikely to help**. Regenerating data at a tighter rtol is the suggested lever.
+- **Data efficiency:** Sobolev with about 3k cosmologies matches value-only with 10k (`runs/scaling_analysis_v7`). With V7 Jacobians, Sobolev wins at equal GPU time.
 
-**LHS non-extensibility:** Latin Hypercube designs cannot be extended — generating more samples requires a new seed and concatenating. The 4k and 10k datasets use the same seed 42 but different N, so they have zero overlap and are safe to use as independent train/test sets.
+## Known issues
 
-**Editable install:** If tests crash on import, the venv is pointing at the installed `discoeb` 0.1.0. Re-run `pip install -e .` from the repo root.
+- **Best weights not kept:** all trainers keep the *last* weights of each stage, not the best-validation ones.
+- **Wrong parameter label:** when the npz has no `cosmo_params_names`, `train_sobolev.py` and `train_full_sobolev.py` fall back to the EH names and label ln A_s as "sigma8" in plots and CSVs.
+- **Undocumented merge:** no script in the repo merges `jacobians_*.npz` slices into `training_data_10k.npz`.
+- **Stale comment:** `gpu_job_train.sh`'s header still says the optimizer default is "two separate".
 
-## Future Development Directions
+## Open directions (from `text_files/` notes)
 
-The central research direction is building a **differentiable emulator** — one whose gradients ∂P(k)/∂θ match those of the full DISCO-EB solver. This requires:
+1. **Robust model ranking:** multi-seed (3–5) runs of the top Sobolev variants, plus a fresh untouched test set. λ and the reference were tuned on the current 4k test set.
+2. **Loss weighting:** try tempered Jacobian whitening (α = 0.25 / 0.5) and floored k-column weights, then retune λ.
+3. **Lower floor:** generate training data at rtol = 1e-5 to get below 0.017%.
+4. **Factorize growth for z:** z is the hardest Jacobian column.
+5. **Extend to 9 parameters:** add w0, wa and m_ν. The fast-Jacobian tricks are already validated for them. Keep w priors non-phantom.
+6. **Faster Jacobian generation:** bucket k-modes by solver step count (about 85% of lane-steps are masked no-ops), for a possible further ~2×.
+7. **Fisher / HMC:** `notebooks/paper_scripts/nb_discoeb_fisher_forecast_emu.ipynb` has the emulator Fisher forecast. Next is HMC with posterior comparison against the full solver.
+8. **Training-loop fixes:** keep best-val weights, log the loss per Jacobian column, avoid a host sync per minibatch, try float32.
 
-1. **Sobolev training** — augment the standard log10(P(k)) loss with a derivative loss term:
-   `L = L_function + λ · L_derivative`
-   where L_derivative = RMSE(∂log P/∂θ_emulator − ∂log P/∂θ_DISCO-EB).
-   The derivative training data (Jacobians) must be pre-computed using `jax.jacfwd` through DISCO-EB and stored in the `.npz` alongside P(k). See `emulator/old_scripts/jax_nn_sobolev.py` for a prior attempt.
+## Key technical notes
 
-2. **Gradient accuracy benchmarking** — after training, compare `jax.jacfwd(emulator)` vs `jax.jacfwd(DISCO-EB)` across the test set. The relevant quantity is the relative error in ∂log P(k)/∂θ_i for each parameter, not just P(k) accuracy.
-
-3. **HMC / Fisher forecast integration** — once gradient accuracy is validated, plug the emulator into a downstream inference pipeline (e.g. NumPyro or Blackjax HMC) and verify that posteriors match those from the full solver.
-
-4. **Hyperparameter optimisation** — most impactful levers are depth (try 4×512), batch size schedule (smaller early, larger late), and patience. The bottleneck at this point is more likely training set size than architecture; scaling to 50k cosmologies is the clearest path to sub-0.01% accuracy.
-
-5. **Training data scaling** — Sobolev training requires Jacobian computation (6 parameters × 420 k-modes per cosmology), which is 2–5× more expensive per sample than function-only data. Budget accordingly when designing the generation job.
+- **JAX deprecations:** `jnp.trapz` was removed, and the code uses `jax.scipy.integrate.trapezoid` with a fallback. jax_cosmo 0.1.0 emits SyntaxWarnings and `pkg_resources` deprecation warnings on import; these are harmless.
+- **Batching:** `evolve_perturbations` vmaps over k-modes. Pass a fixed-size k-array for JIT.
+- **LHS designs cannot be extended.** More samples need a new seed, then concatenation.
