@@ -9,7 +9,10 @@ Key bugs fixed relative to emulator/train_cpj.py (which underperforms):
      targets and forward pass; loss is always computed in the same space.
   2. Near-zero beta init N(0, scale) instead of Uniform[0,1].
   3. Multi-stage learning rate annealing (5 stages by default).
-  4. Separate Adam optimisers for weights vs activation hyperparams (default).
+
+Note on --no-joint-optimizer: both paths take the gradients of weights and activation
+parameters at the same point and update them with Adam, which is elementwise, so they give
+bit-identical models. The legacy path only costs a second backward pass.
 """
 
 import argparse
@@ -28,11 +31,11 @@ from sklearn.metrics import r2_score
 from tqdm import trange
 
 sys.path.insert(0, os.path.dirname(__file__))
-from utils import plot_training_curves
+from utils import plot_training_curves, COSMO_PARAM_NAMES
 
 jax.config.update("jax_enable_x64", True)
 
-PARAM_NAMES = ["omega_b", "omega_cdm", "h", "n_s", "ln10^{10}A_s", "z"]
+PARAM_NAMES = COSMO_PARAM_NAMES   # fallback when the npz has no cosmo_params_names
 
 
 # ── Activation ──────────────────────────────────────────────────────────────
@@ -161,8 +164,10 @@ def train(params_np, spectra_np, args):
                                args.scalar_output_bias)
     val_loss_fn = jit(loss_fn)
 
-    # Single shared optimizer; learning rate updated in-place per stage
-    opt         = optax.inject_hyperparams(optax.adam)(args.learning_rates[0])
+    # One optax transform, two Adam states (equivalent to one: Adam is elementwise); the
+    # learning rate is set per stage as a float64 array, the type the jitted step returns,
+    # so a stage change does not retrace update_step
+    opt         = optax.inject_hyperparams(optax.adam)(jnp.asarray(args.learning_rates[0]))
     opt_state_w = opt.init(weights)
     opt_state_h = opt.init(h_params)
 
@@ -179,7 +184,7 @@ def train(params_np, spectra_np, args):
             h_params = optax.apply_updates(h_params, upd_h)
             return weights, h_params, opt_state_w, opt_state_h, loss_val
     else:
-        # Two separate backward passes — matches jax_nn.py; independent Adam states
+        # Two backward passes at the same point (legacy, as jax_nn.py): same result, slower
         @jit
         def update_step(weights, h_params, opt_state_w, opt_state_h, X_b, Y_b):
             loss_val, gw = value_and_grad(loss_fn, argnums=0)(weights, h_params, X_b, Y_b)
@@ -197,8 +202,8 @@ def train(params_np, spectra_np, args):
         zip(args.learning_rates, args.batch_sizes, args.max_epochs, args.patience)
     ):
         print(f"\nStage {stage + 1}/{n_stages}  lr={lr}  batch_size={bs}", flush=True)
-        opt_state_w.hyperparams["learning_rate"] = lr
-        opt_state_h.hyperparams["learning_rate"] = lr
+        opt_state_w.hyperparams["learning_rate"] = jnp.asarray(lr, dtype=jnp.float64)
+        opt_state_h.hyperparams["learning_rate"] = jnp.asarray(lr, dtype=jnp.float64)
 
         n_tr       = X_tr.shape[0]
         best_val   = np.inf
@@ -218,10 +223,10 @@ def train(params_np, spectra_np, args):
                     weights, h_params, opt_state_w, opt_state_h, batch_loss = update_step(
                         weights, h_params, opt_state_w, opt_state_h, X_b, Y_b
                     )
-                    batch_losses.append(float(batch_loss))
+                    batch_losses.append(batch_loss)   # stays on device: no sync per step
 
                 val_loss = float(val_loss_fn(weights, h_params, X_val, Y_val))
-                history['train_loss'].append(float(np.mean(batch_losses)))
+                history['train_loss'].append(float(jnp.mean(jnp.stack(batch_losses))))
                 history['val_loss'].append(val_loss)
                 history['lr'].append(lr)
                 t.set_postfix(val_loss=f"{val_loss:.6f}")
@@ -242,7 +247,8 @@ def train(params_np, spectra_np, args):
         )
         Y_val_lin = 10.0 ** np.array(Y_val) if args.log_transform else np.array(Y_val)
         r2 = r2_score(Y_val_lin, val_preds_lin)
-        print(f"  val_loss={best_val:.6f}  R²={r2:.6f}")
+        print(f"  best val_loss={best_val:.6f}  final val_loss={val_loss:.6f}  "
+              f"R²(final weights)={r2:.6f}")
 
     norm_stats = {
         "param_mean": np.array(param_mean),
@@ -334,7 +340,8 @@ def build_parser():
     p.add_argument("--beta-init", choices=["normal", "uniform"], default="normal",
                    help="Beta init: normal≈0 (jax_nn.py) or uniform U[0,1] (train_cpj.py)")
     p.add_argument("--no-joint-optimizer", dest="joint_optimizer", action="store_false",
-                   help="Use two separate Adam states for weights and h_params (default: joint)")
+                   help="Legacy: gradients of weights and h_params from two backward passes. "
+                        "Gives the same model as the default (Adam is elementwise), only slower")
     p.set_defaults(joint_optimizer=True)
     p.add_argument("--scalar-output-bias", action="store_true",
                    help="Use b[-1] scalar bias on output layer (reproduces jax_nn.py behaviour)")
@@ -359,6 +366,10 @@ def main():
     params_np  = data["cosmo_params_samples"]
     spectra_np = data["power_spectra"]
     k_modes    = data["k_modes"]
+    param_names = ([str(x) for x in data["cosmo_params_names"]]
+                   if "cosmo_params_names" in data else list(PARAM_NAMES))
+    if len(param_names) != params_np.shape[1]:
+        raise SystemExit(f"{len(param_names)} parameter names for {params_np.shape[1]} columns")
     if args.n_train > 0:
         params_np  = params_np[:args.n_train]
         spectra_np = spectra_np[:args.n_train]
@@ -372,7 +383,7 @@ def main():
     train_time = time.time() - t0
     print(f"\nTotal training time: {train_time:.1f}s", flush=True)
 
-    save_model(weights, h_params, norm_stats, k_modes, PARAM_NAMES, args.output)
+    save_model(weights, h_params, norm_stats, k_modes, param_names, args.output)
 
     stem = os.path.splitext(os.path.abspath(args.output))[0]
     plot_training_curves(

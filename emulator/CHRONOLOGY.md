@@ -59,7 +59,8 @@ Unless noted, accuracy numbers are fractional |ΔP/P| on the independent 4k DISC
 - ω_b Jacobian about 22× better.
 
 ## Phase 4: 6 Jul, training-loop experiments
-- **Joint optimizer** (one Adam for weights and activations): a small gain, Sobolev median 9.4e-5 → 8.1e-5. Kept.
+- **Joint optimizer** (one backward pass for weights and activations): recorded as a small gain, Sobolev median 9.4e-5 → 8.1e-5, and kept.
+  - **Correction (8 Dec 2026):** in the current trainers the joint and `--no-joint-optimizer` paths give **bit-identical** models. Both take the gradients at the same point, and Adam is elementwise. The recorded gain is therefore within the 20–30% seed scatter, unless an earlier non-joint path differed; there is no git history to check. The flag only saves a second backward pass.
 - **MSE vs RMSE:** MSE was much worse (median 0.89%). RMSE kept.
 - **`feat_std` Jacobian normalisation:** similar median, but max 0.38% and a worse ω_b gradient. Rejected.
 - **Training-set size sweep**, 100 to 10k (`analyze_sweep_n_train.py`, `runs/sweep_n_train`):
@@ -120,7 +121,7 @@ Two approaches were rejected: the `stop_gradient(W)` shortcut (15–26% bias) an
 | 2 Jul | linear P(k) | ~0.3–0.8% | 10–20% | >1000% |
 | 3 Jul | log10 `train.py` | 1.9e-4 | 8.8e-4 | 2.7% |
 | 5 Jul | Sobolev | 9.4e-5 | 3.4e-4 | 0.20% |
-| 6 Jul | Sobolev + joint optimizer | 8.1e-5 | 3.1e-4 | 0.19% |
+| 6 Jul | Sobolev + joint optimizer (a rerun: same maths, see Phase 4) | 8.1e-5 | 3.1e-4 | 0.19% |
 | 21 Jul | factorized Sobolev (primordial) | 7.6e-5 | 2.9e-4 | 0.19% |
 | 22 Jul | full θ+k Sobolev (λ_k = 0.05) | 7.2e-5 | 2.9e-4 | 0.22% |
 
@@ -148,9 +149,35 @@ Everything after that is incremental. The notes attribute the remaining error fl
 | ≤ 2025 | `jax_nn_legacy.py` | Original: linear P(k), leaky train/validation split |
 | 3 Jul | `jax_nn.py`, `train.py` | Bugs fixed, log10 target, flag-driven |
 | 3–5 Jul | `train_sobolev.py` | + λ·RMSE on ∂log P/∂θ |
-| 6 Jul | `train.py --joint-optimizer` | One Adam for weights and activations |
+| 6 Jul | `train.py --joint-optimizer` | One backward pass for weights and activations (same model as two; only faster) |
 | 7 Jul | `train_factorized.py` | Analytic n_s/A_s part + learned residual |
 | 14 Jul | `train_sobolev.py --jac-norm` | `feat_std` / `rms_column` / `rms_kcolumn` options (all worse than raw) |
 | 20–21 Jul | `train_factorized.py --reference`, `train_factorized_sobolev.py` | Choice of reference, Sobolev on the residual |
 | 21 Jul | `train_k_sobolev.py` | Smoothness term along k |
 | 21–22 Jul | `train_full_sobolev.py` | θ and k Sobolev terms combined |
+
+## 8 Dec 2026: trainer review (`train.py`, `train_sobolev.py`)
+- **Joint optimizer:** a no-op for the result (see Phase 4).
+- **Per-epoch overhead removed**, with bit-identical weights (verified on CPU with the old and new scripts):
+  - The Sobolev train-loss monitor ran outside `jit`. Old N-scaling runs spent about 49 ms per epoch on fixed costs, against 7.5 ms per step: about 40% of training time at 10k and about 70% at 3k.
+  - Batch losses no longer force a host sync every step.
+  - The learning rate is set as a strong float64, so a stage change no longer retraces `update_step`.
+- **Labels and guards:**
+  - The trainers save the npz's `cosmo_params_names`. The fallback is the DISCO-EB names (no more "sigma8").
+  - `train_sobolev.py` refuses `--no-log-transform`, which would mix ∂P/∂θ with ∂log10P/∂θ.
+- **Measured, not changed:**
+  - Keeping the last weights costs 0–2% of validation loss in the final stage.
+  - Sobolev early stopping is driven by the derivative term (45–500× the value term).
+  - Patience counted in epochs makes the optimizer-step budget grow with N.
+
+## 8 Dec 2026: Sobolev loss weighting (`emulator/loss_weighting/`)
+- **Diagnosis:**
+  - The pooled raw derivative RMSE weights columns by RMS(J_i)². Per unit of relative error that is ω_b 1760×, ω_cdm 1236×, n_s 150×, A_s 7×, z 3×, h 1×.
+  - In trained models ∂ω_b drives about 70% of each update, and h + n_s + A_s + z together under 1%.
+- **λ sweep of the raw loss (0.1–10, 3 seeds):** everything within ±20% over 0.3–3. Stopping on the value loss changes nothing.
+- **Winner: equal relative column weights** (`--jac-norm power --jac-alpha 1`, λ = 3; λ 3–10 is a plateau).
+  - Against the raw loss: median P(k) 0.41×, max 0.66×, ∂h 0.15×, ∂z 0.16×, E_quad 0.32×, ∂ω_b and ∂ω_cdm unchanged.
+  - Log-sum (scale-free) over-polishes n_s and A_s, and ω_cdm gets 2.5× worse.
+- **At equal GPU time on upstream data,** Sobolev at 10k (α = 1) now beats value-only at 100k on gradients (1.7×), ∂h and ∂z, ties on max, and loses on median P(k) (1.6×).
+- **The July note's verdict against `rms_column` was an artefact** of its metric (median relative error) and of the old h-column scale.
+

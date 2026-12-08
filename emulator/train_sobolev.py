@@ -10,8 +10,13 @@ The derivative loss forces the emulator's Jacobians to match the training data,
 enabling accurate gradient-based inference (HMC, Fisher forecasts).
 
 NOTE: each training step runs vmap(jacfwd(forward)) inside the backward pass,
-making each step ~6× more expensive than standard training. Reduce --batch-sizes
+making each step ~5× more expensive than standard training. Reduce --batch-sizes
 if GPU memory is a concern.
+
+The derivative term compares the network's d(output)/dθ with dlogPk_dtheta, which is
+∂log10P/∂θ, so it requires the log10 target (--no-log-transform is refused).
+--no-joint-optimizer gives a bit-identical model (Adam is elementwise); it only costs a
+second backward pass.
 
 Default data: emulator/training_data/training_data_10k.npz (contains dlogPk_dtheta).
 To use DISCO-EB data, run generate_training_data.py with Jacobians enabled first.
@@ -33,11 +38,12 @@ from sklearn.metrics import r2_score
 from tqdm import trange
 
 sys.path.insert(0, os.path.dirname(__file__))
-from utils import plot_sobolev_training_curves
+from utils import plot_sobolev_training_curves, COSMO_PARAM_NAMES
 
 jax.config.update("jax_enable_x64", True)
 
-EH_PARAM_NAMES = ['omega_b', 'omega_cdm', 'h', 'n_s', 'sigma8', 'z']
+# fallback when the npz has no cosmo_params_names (the EH datasets store their own names)
+PARAM_NAMES = COSMO_PARAM_NAMES
 
 
 # ── Activation ──────────────────────────────────────────────────────────────
@@ -84,7 +90,7 @@ def predict(weights, h_params, param_mean, param_std, feat_mean, feat_std,
 
 def make_sobolev_loss_fn(param_mean, param_std, feat_mean, feat_std,
                          loss_type, scalar_output_bias, lam, jac_norm="none",
-                         jac_rms=None):
+                         jac_rms=None, deriv_agg="pooled"):
     """
     Factory: returns (_loss, _losses_all) with derivative term.
 
@@ -107,8 +113,18 @@ def make_sobolev_loss_fn(param_mean, param_std, feat_mean, feat_std,
                     the objective is independent of the sampling design.
       'rms_kcolumn' data-driven per-(k, column): J / RMS_samples(J_true).
                     Warning: over-weights k-modes where J_true crosses zero.
-    For the rms_* modes jac_rms carries the precomputed RMS array (shape
+      'power'       tempered column whitening: J * (RMS_col / geo-mean RMS_col)^(-alpha);
+                    alpha = 0 is 'none', alpha = 1 is 'rms_column' up to one constant.
+    For the rms_* and power modes jac_rms carries the precomputed scale array (shape
     (n_params,) or (N_k, n_params)); it is None otherwise.
+
+    deriv_agg chooses how the terms are combined:
+      'pooled'  L = RMSE_fn + lam * RMSE over all columns (original behaviour)
+      'logsum'  L = log RMSE_fn + lam * mean_i log RMSE_i, one RMSE per Jacobian column.
+                Scale-free: column units and jac_norm drop out, each term's gradient is
+                normalised by its own MSE, so a 2x improvement counts the same in every
+                column. lam weighs the value term against the average column.
+                _losses_all then reports exp(L), RMSE_fn and the geometric-mean column RMSE.
     """
     def _fwd(weights, h_params, x):
         return forward(weights, h_params, param_mean, param_std,
@@ -116,7 +132,7 @@ def make_sobolev_loss_fn(param_mean, param_std, feat_mean, feat_std,
 
     # Jacobian scale factor — broadcasts against (N_k, n_params), baked in as a
     # compile-time constant so XLA folds it into the graph with no runtime cost.
-    if jac_norm in ('rms_column', 'rms_kcolumn'):
+    if jac_norm in ('rms_column', 'rms_kcolumn', 'power'):
         # (n_params,) or (N_k, n_params); RMS(J_true) precomputed in train()
         _jac_scale = 1.0 / jnp.asarray(jac_rms)
     elif jac_norm == 'feat_std':
@@ -125,7 +141,17 @@ def make_sobolev_loss_fn(param_mean, param_std, feat_mean, feat_std,
     else:
         _jac_scale = 1.0   # no rescaling; raw ∂log10P/∂θ units
 
+    def _logsum_parts(weights, h_params, X, Y, J_true):
+        preds  = vmap(lambda x: _fwd(weights, h_params, x))(X)
+        J_pred = vmap(jax.jacfwd(lambda x: _fwd(weights, h_params, x)))(X)
+        rmse_fn = jnp.sqrt(jnp.mean((preds - Y) ** 2))
+        rmse_i  = jnp.sqrt(jnp.mean(((J_pred - J_true) * _jac_scale) ** 2, axis=(0, 1)))
+        log_total = jnp.log(rmse_fn) + lam * jnp.mean(jnp.log(rmse_i))
+        return log_total, rmse_fn, jnp.exp(jnp.mean(jnp.log(rmse_i)))
+
     def _loss(weights, h_params, X, Y, J_true):
+        if deriv_agg == "logsum":
+            return _logsum_parts(weights, h_params, X, Y, J_true)[0]
         preds = vmap(lambda x: _fwd(weights, h_params, x))(X)
         sq_fn = jnp.mean((preds - Y) ** 2)
         L_fn  = jnp.sqrt(sq_fn) if loss_type == "rmse" else sq_fn
@@ -137,6 +163,9 @@ def make_sobolev_loss_fn(param_mean, param_std, feat_mean, feat_std,
         return L_fn + lam * L_deriv
 
     def _losses_all(weights, h_params, X, Y, J_true):
+        if deriv_agg == "logsum":
+            log_total, rmse_fn, geo = _logsum_parts(weights, h_params, X, Y, J_true)
+            return jnp.exp(log_total), rmse_fn, geo
         preds = vmap(lambda x: _fwd(weights, h_params, x))(X)
         sq_fn = jnp.mean((preds - Y) ** 2)
         L_fn  = jnp.sqrt(sq_fn) if loss_type == "rmse" else sq_fn
@@ -215,6 +244,9 @@ def train(params_np, spectra_np, jacs_np, args):
         jac_rms = jnp.sqrt(jnp.mean(J_tr ** 2, axis=(0, 1))) + 1e-30
     elif args.jac_norm == 'rms_kcolumn':
         jac_rms = jnp.sqrt(jnp.mean(J_tr ** 2, axis=0)) + 1e-30
+    elif args.jac_norm == 'power':
+        col = jnp.sqrt(jnp.mean(J_tr ** 2, axis=(0, 1))) + 1e-30
+        jac_rms = (col / jnp.exp(jnp.mean(jnp.log(col)))) ** args.jac_alpha
     if jac_rms is not None:
         with np.printoptions(precision=3):
             print(f"jac-norm={args.jac_norm}: column RMS(J_true) = "
@@ -231,11 +263,13 @@ def train(params_np, spectra_np, jacs_np, args):
     loss_fn, losses_all_fn = make_sobolev_loss_fn(
         param_mean, param_std, feat_mean, feat_std,
         args.loss, args.scalar_output_bias, args.sobolev_lambda, args.jac_norm,
-        jac_rms=jac_rms,
+        jac_rms=jac_rms, deriv_agg=args.deriv_agg,
     )
+    # jitted monitoring (the train-subset call used to run op by op, ~40 ms per epoch)
     val_losses_all = jit(losses_all_fn)
 
-    opt         = optax.inject_hyperparams(optax.adam)(args.learning_rates[0])
+    # learning rate as a float64 array, the type the jitted step returns: no retrace per stage
+    opt         = optax.inject_hyperparams(optax.adam)(jnp.asarray(args.learning_rates[0]))
     opt_state_w = opt.init(weights)
     opt_state_h = opt.init(h_params)
 
@@ -277,10 +311,11 @@ def train(params_np, spectra_np, jacs_np, args):
     ):
         print(f"\nStage {stage + 1}/{n_stages}  lr={lr}  batch_size={bs}  λ={args.sobolev_lambda}",
               flush=True)
-        opt_state_w.hyperparams["learning_rate"] = lr
-        opt_state_h.hyperparams["learning_rate"] = lr
+        opt_state_w.hyperparams["learning_rate"] = jnp.asarray(lr, dtype=jnp.float64)
+        opt_state_h.hyperparams["learning_rate"] = jnp.asarray(lr, dtype=jnp.float64)
 
         n_tr       = X_tr.shape[0]
+        X_mon, Y_mon, J_mon = X_tr[:bs], Y_tr[:bs], J_tr[:bs]   # fixed train-loss monitor subset
         best_val   = np.inf
         stop_count = 0
 
@@ -300,30 +335,30 @@ def train(params_np, spectra_np, jacs_np, args):
                     weights, h_params, opt_state_w, opt_state_h, batch_loss = update_step(
                         weights, h_params, opt_state_w, opt_state_h, X_b, Y_b, J_b
                     )
-                    batch_losses.append(float(batch_loss))
+                    batch_losses.append(batch_loss)   # stays on device: no sync per step
 
-                # Full-validation monitoring (once per epoch, no grad)
-                val_total, val_fn, val_deriv = val_losses_all(
-                    weights, h_params, X_val, Y_val, J_val
-                )
-                tr_total, tr_fn, tr_deriv = losses_all_fn(
-                    weights, h_params, X_tr[:bs], Y_tr[:bs], J_tr[:bs]
-                )
+                # Monitoring once per epoch, no grad; one device->host transfer
+                val_all = val_losses_all(weights, h_params, X_val, Y_val, J_val)
+                tr_all  = val_losses_all(weights, h_params, X_mon, Y_mon, J_mon)
+                (val_total, val_fn, val_deriv), (tr_total, tr_fn, tr_deriv), tr_mean = (
+                    jax.device_get((val_all, tr_all, jnp.mean(jnp.stack(batch_losses)))))
+                val_total, val_fn, val_deriv = float(val_total), float(val_fn), float(val_deriv)
 
-                history['train_loss'].append(float(np.mean(batch_losses)))
+                # logsum batch losses are logs: report exp(mean), positive like the others
+                history['train_loss'].append(float(np.exp(tr_mean)) if args.deriv_agg == "logsum"
+                                            else float(tr_mean))
                 history['train_loss_fn'].append(float(tr_fn))
                 history['train_loss_deriv'].append(float(tr_deriv))
-                history['val_loss'].append(float(val_total))
-                history['val_loss_fn'].append(float(val_fn))
-                history['val_loss_deriv'].append(float(val_deriv))
+                history['val_loss'].append(val_total)
+                history['val_loss_fn'].append(val_fn)
+                history['val_loss_deriv'].append(val_deriv)
                 history['lr'].append(lr)
 
-                t.set_postfix(val=f"{float(val_total):.5f}",
-                              fn=f"{float(val_fn):.5f}",
-                              d=f"{float(val_deriv):.5f}")
+                t.set_postfix(val=f"{val_total:.5f}", fn=f"{val_fn:.5f}", d=f"{val_deriv:.5f}")
 
-                if float(val_total) < best_val:
-                    best_val   = float(val_total)
+                crit = val_fn if args.stop_on == "fn" else val_total
+                if crit < best_val:
+                    best_val   = crit
                     stop_count = 0
                 else:
                     stop_count += 1
@@ -338,7 +373,8 @@ def train(params_np, spectra_np, jacs_np, args):
         )
         Y_val_lin = 10.0 ** np.array(Y_val) if args.log_transform else np.array(Y_val)
         r2 = r2_score(Y_val_lin, val_preds_lin)
-        print(f"  val_total={best_val:.6f}  R²={r2:.6f}")
+        print(f"  best val_{args.stop_on}={best_val:.6g}  final val_total={val_total:.6g}  "
+              f"R²(final weights)={r2:.6f}")
 
     norm_stats = {
         "param_mean":         np.array(param_mean),
@@ -408,10 +444,11 @@ def build_parser():
     p.add_argument("--alpha-init-scale",  type=float, default=1e-3, metavar="S")
     p.add_argument("--beta-init", choices=["normal", "uniform"], default="normal")
     p.add_argument("--no-joint-optimizer", dest="joint_optimizer", action="store_false",
-                   help="Use two separate Adam states for weights and h_params (default: joint)")
+                   help="Legacy: gradients of weights and h_params from two backward passes. "
+                        "Gives the same model as the default (Adam is elementwise), only slower")
     p.set_defaults(joint_optimizer=True)
     p.add_argument("--jac-norm",
-                   choices=["none", "feat_std", "rms_column", "rms_kcolumn"],
+                   choices=["none", "feat_std", "rms_column", "rms_kcolumn", "power"],
                    default="none",
                    help="Scale by which the derivative-loss residual is "
                         "weighted. 'none': raw ∂log10P/∂θ. 'feat_std': "
@@ -420,12 +457,24 @@ def build_parser():
                         "(dimensionless, box-independent; one scale per "
                         "parameter). 'rms_kcolumn': per (k, parameter) — "
                         "over-weights Jacobian zero crossings.")
+    p.add_argument("--jac-alpha", type=float, default=0.5,
+                   help="--jac-norm power: exponent of the tempered column whitening "
+                        "(0 = raw, 1 = equal relative weight per column)")
+    p.add_argument("--deriv-agg", choices=["pooled", "logsum"], default="pooled",
+                   help="pooled: RMSE_fn + λ·RMSE over all columns (original). logsum: "
+                        "log RMSE_fn + λ·mean_i log RMSE_i (scale-free, per column)")
+    p.add_argument("--stop-on", choices=["total", "fn"], default="total",
+                   help="Early-stopping criterion: the training loss total (original) or "
+                        "the value RMSE alone")
     p.add_argument("--scalar-output-bias", action="store_true")
     return p
 
 
 def main():
     args = build_parser().parse_args()
+    if not args.log_transform:
+        raise SystemExit("--no-log-transform is not supported: the derivative loss compares the "
+                         "network's d(output)/dθ with dlogPk_dtheta = ∂log10P/∂θ")
 
     lengths = {
         "--learning-rates": len(args.learning_rates),
@@ -455,13 +504,18 @@ def main():
         jacs_np    = jacs_np[:args.n_train]
         print(f"  subsetting to first {args.n_train} samples")
 
-    param_names = list(data.get("cosmo_params_names", EH_PARAM_NAMES))
+    param_names = ([str(x) for x in data["cosmo_params_names"]]
+                   if "cosmo_params_names" in data else list(PARAM_NAMES))
+    if len(param_names) != params_np.shape[1]:
+        raise SystemExit(f"{len(param_names)} parameter names for {params_np.shape[1]} columns")
 
     print(f"  {params_np.shape[0]} cosmologies × {k_modes.shape[0]} k-modes × "
           f"{jacs_np.shape[2]} params")
     print(f"  loss={args.loss}  log_transform={args.log_transform}  "
           f"n_hidden={args.n_hidden}  stages={len(args.learning_rates)}  "
-          f"λ={args.sobolev_lambda}  jac_norm={args.jac_norm}")
+          f"λ={args.sobolev_lambda}  jac_norm={args.jac_norm}"
+          + (f"(alpha={args.jac_alpha})" if args.jac_norm == "power" else "")
+          + f"  deriv_agg={args.deriv_agg}  stop_on={args.stop_on}")
 
     t0 = time.time()
     weights, h_params, norm_stats, history = train(params_np, spectra_np, jacs_np, args)

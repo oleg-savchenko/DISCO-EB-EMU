@@ -40,12 +40,12 @@ from sklearn.metrics import r2_score
 from tqdm import trange
 
 sys.path.insert(0, os.path.dirname(__file__))
-from utils import plot_full_sobolev_training_curves
+from utils import plot_full_sobolev_training_curves, COSMO_PARAM_NAMES
 from train_k_sobolev import build_k_deriv_operator
 
 jax.config.update("jax_enable_x64", True)
 
-EH_PARAM_NAMES = ['omega_b', 'omega_cdm', 'h', 'n_s', 'sigma8', 'z']
+# fallback names: utils.COSMO_PARAM_NAMES (the EH datasets store their own names)
 
 
 # ── Activation ──────────────────────────────────────────────────────────────
@@ -489,7 +489,8 @@ def main():
         jacs_np    = jacs_np[:args.n_train]
         print(f"  subsetting to first {args.n_train} samples")
 
-    param_names = list(data.get("cosmo_params_names", EH_PARAM_NAMES))
+    param_names = ([str(x) for x in data["cosmo_params_names"]]
+                   if "cosmo_params_names" in data else list(COSMO_PARAM_NAMES))
 
     print(f"  {params_np.shape[0]} cosmologies × {k_modes.shape[0]} k-modes × "
           f"{jacs_np.shape[2]} params")

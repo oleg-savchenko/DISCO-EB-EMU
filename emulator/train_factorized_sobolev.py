@@ -75,7 +75,7 @@ from utils import plot_sobolev_training_curves
 from train import forward, init_params
 from train_factorized import (
     PARAM_NAMES_FULL, LEARNED_IDX, PARAM_NAMES_LEARNED, KP, LN10,
-    analytic_part, analytic_jacobian_columns, predict, predict_log10,
+    analytic_part, analytic_jacobian_columns, predict, predict_log10, resolve_reference,
     load_model,
 )
 
@@ -86,7 +86,7 @@ jax.config.update("jax_enable_x64", True)
 
 def make_factorized_sobolev_loss_fn(param_mean, param_std, feat_mean, feat_std,
                                     loss_type, scalar_output_bias, lam,
-                                    jac_norm="none", jac_rms=None):
+                                    jac_norm="none", jac_rms=None, deriv_agg="pooled"):
     """Factory: returns (_loss, _losses_all), mirroring
     train_sobolev.make_sobolev_loss_fn's structure/options but operating on
     the 4-dim LEARNED input space and a residual Jacobian target (see module
@@ -94,6 +94,9 @@ def make_factorized_sobolev_loss_fn(param_mean, param_std, feat_mean, feat_std,
 
     jac_norm: 'none' | 'feat_std' | 'rms_column' | 'rms_kcolumn' — identical
     semantics to train_sobolev.py, computed over the 4 learned columns.
+    deriv_agg: 'pooled' (original) or 'logsum' — log RMSE_fn + lam * mean_i log RMSE_i over the
+    4 learned columns, as in train_sobolev.py; _losses_all then reports exp(L), RMSE_fn and
+    the geometric-mean column RMSE.
     """
     def _fwd(weights, h_params, x4):
         return forward(weights, h_params, param_mean, param_std,
@@ -106,7 +109,17 @@ def make_factorized_sobolev_loss_fn(param_mean, param_std, feat_mean, feat_std,
     else:
         _jac_scale = 1.0
 
+    def _logsum_parts(weights, h_params, X4, Y, J_res_true):
+        preds  = vmap(lambda x: _fwd(weights, h_params, x))(X4)
+        J_pred = vmap(jax.jacfwd(lambda x: _fwd(weights, h_params, x)))(X4)
+        rmse_fn = jnp.sqrt(jnp.mean((preds - Y) ** 2))
+        rmse_i  = jnp.sqrt(jnp.mean(((J_pred - J_res_true) * _jac_scale) ** 2, axis=(0, 1)))
+        return (jnp.log(rmse_fn) + lam * jnp.mean(jnp.log(rmse_i)), rmse_fn,
+                jnp.exp(jnp.mean(jnp.log(rmse_i))))
+
     def _loss(weights, h_params, X4, Y, J_res_true):
+        if deriv_agg == "logsum":
+            return _logsum_parts(weights, h_params, X4, Y, J_res_true)[0]
         preds = vmap(lambda x: _fwd(weights, h_params, x))(X4)
         sq_fn = jnp.mean((preds - Y) ** 2)
         L_fn  = jnp.sqrt(sq_fn) if loss_type == "rmse" else sq_fn
@@ -118,6 +131,9 @@ def make_factorized_sobolev_loss_fn(param_mean, param_std, feat_mean, feat_std,
         return L_fn + lam * L_deriv
 
     def _losses_all(weights, h_params, X4, Y, J_res_true):
+        if deriv_agg == "logsum":
+            log_total, rmse_fn, geo = _logsum_parts(weights, h_params, X4, Y, J_res_true)
+            return jnp.exp(log_total), rmse_fn, geo
         preds = vmap(lambda x: _fwd(weights, h_params, x))(X4)
         sq_fn = jnp.mean((preds - Y) ** 2)
         L_fn  = jnp.sqrt(sq_fn) if loss_type == "rmse" else sq_fn
@@ -214,11 +230,11 @@ def train(params_np, spectra_np, jacs_np, k_modes, args):
     loss_fn, losses_all_fn = make_factorized_sobolev_loss_fn(
         param_mean, param_std, feat_mean, feat_std,
         args.loss, args.scalar_output_bias, args.sobolev_lambda, args.jac_norm,
-        jac_rms=jac_rms,
+        jac_rms=jac_rms, deriv_agg=args.deriv_agg,
     )
     val_losses_all = jit(losses_all_fn)
 
-    opt         = optax.inject_hyperparams(optax.adam)(args.learning_rates[0])
+    opt         = optax.inject_hyperparams(optax.adam)(jnp.asarray(args.learning_rates[0]))
     opt_state_w = opt.init(weights)
     opt_state_h = opt.init(h_params)
 
@@ -261,10 +277,11 @@ def train(params_np, spectra_np, jacs_np, k_modes, args):
     ):
         print(f"\nStage {stage + 1}/{n_stages}  lr={lr}  batch_size={bs}  "
               f"λ={args.sobolev_lambda}", flush=True)
-        opt_state_w.hyperparams["learning_rate"] = lr
-        opt_state_h.hyperparams["learning_rate"] = lr
+        opt_state_w.hyperparams["learning_rate"] = jnp.asarray(lr, dtype=jnp.float64)
+        opt_state_h.hyperparams["learning_rate"] = jnp.asarray(lr, dtype=jnp.float64)
 
         n_tr       = X_tr.shape[0]
+        X_mon, Y_mon, J_mon = X_tr[:bs], Y_tr[:bs], J_tr[:bs]   # fixed train-loss monitor subset
         best_val   = np.inf
         stop_count = 0
 
@@ -284,16 +301,19 @@ def train(params_np, spectra_np, jacs_np, k_modes, args):
                     weights, h_params, opt_state_w, opt_state_h, batch_loss = update_step(
                         weights, h_params, opt_state_w, opt_state_h, X_b, Y_b, J_b
                     )
-                    batch_losses.append(float(batch_loss))
+                    batch_losses.append(batch_loss)   # stays on device: no sync per step
 
+                # jitted monitoring (the train-subset call used to run op by op)
                 val_total, val_fn, val_deriv = val_losses_all(
                     weights, h_params, X_val, Y_val, J_val
                 )
-                tr_total, tr_fn, tr_deriv = losses_all_fn(
-                    weights, h_params, X_tr[:bs], Y_tr[:bs], J_tr[:bs]
+                tr_total, tr_fn, tr_deriv = val_losses_all(
+                    weights, h_params, X_mon, Y_mon, J_mon
                 )
 
-                history['train_loss'].append(float(np.mean(batch_losses)))
+                tr_mean = jnp.mean(jnp.stack(batch_losses))
+                history['train_loss'].append(float(jnp.exp(tr_mean)) if args.deriv_agg == "logsum"
+                                            else float(tr_mean))
                 history['train_loss_fn'].append(float(tr_fn))
                 history['train_loss_deriv'].append(float(tr_deriv))
                 history['val_loss'].append(float(val_total))
@@ -380,7 +400,7 @@ def build_parser():
     p.add_argument("--output",
                    default="./emulator/runs/model_factorized_sobolev.pkl")
     p.add_argument("--reference",
-                   choices=["primordial", "eh", "eh_no_growth"], default="eh",
+                   choices=["primordial", "primordial_mpc", "eh", "eh_no_growth"], default="eh",
                    help="Analytic part subtracted before learning (see "
                         "train_factorized.py). Default 'eh': with explicit "
                         "Sobolev supervision on the residual (this script), "
@@ -391,6 +411,9 @@ def build_parser():
                         "See text_files/eh_reference_comparison.md.")
     p.add_argument("--sobolev-lambda", type=float, default=1.0, metavar="LAM",
                    help="Weight λ for the derivative loss term")
+    p.add_argument("--deriv-agg", choices=["pooled", "logsum"], default="pooled",
+                   help="pooled: RMSE_fn + λ·RMSE over the learned columns (original). logsum: "
+                        "log RMSE_fn + λ·mean_i log RMSE_i (scale-free, per column)")
     p.add_argument("--jac-norm",
                    choices=["none", "feat_std", "rms_column", "rms_kcolumn"],
                    default="none",
@@ -437,6 +460,7 @@ def main():
     params_np  = data["cosmo_params_samples"]
     spectra_np = data["power_spectra"]
     k_modes    = data["k_modes"]
+    args.reference = resolve_reference(args.reference, data)
     if "dlogPk_dtheta" not in data:
         raise SystemExit(
             "ERROR: 'dlogPk_dtheta' key not found in dataset.\n"

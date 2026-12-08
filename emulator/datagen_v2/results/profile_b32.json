@@ -1,0 +1,33 @@
+{
+ "spectra_production": {
+  "first": 115.89778304100037,
+  "steady": 44.0600152015686
+ },
+ "spectra_fwd_lu": {
+  "first": 102.48499822616577,
+  "steady": 43.56323575973511,
+  "maxrel": 0.0002411734894833817
+ },
+ "spectra_fwd_inv": {
+  "first": 120.13663125038147,
+  "steady": 50.59781575202942,
+  "maxrel_vs_lu": 0.00024544965681350117
+ },
+ "background": {
+  "first": 22.683824062347412,
+  "steady": 1.2674970626831055
+ },
+ "step_components_ms": {
+  "vf (1 RHS eval)": 1.039266586303711,
+  "J = jacfwd(vf) (81 jvps)": 7.581949234008789,
+  "jvp of vf (J x)": 1.0097026824951172,
+  "lu_factor": 40.407419204711914,
+  "8x lu_solve": 14.47153091430664,
+  "inverse from LU": 20.302772521972656,
+  "8x matvec (inverse)": 4.355430603027344,
+  "full Rodas5 step (lu)": 58.9907169342041,
+  "full Rodas5 step (inv_cls)": 67.62290000915527
+ },
+ "lanes": 13440,
+ "batch": 32
+}

@@ -28,7 +28,7 @@
 #   --weight-init-scale  FLOAT    Std of N(0,S) weight init             [default: 1e-3]
 #   --alpha-init-scale   FLOAT    Std of N(0,S) activation alpha init   [default: 1e-3]
 #   --beta-init      normal|uniform  Activation beta init               [default: normal]
-#   --joint-optimizer             One optimizer over (weights, h_params) [default: two separate]
+#   --no-joint-optimizer          Legacy two-backward-pass update (same model, slower) [default: joint]
 #
 # EXAMPLES (run from /cfs/home/olsa2593/EB-DISCO-EMU):
 #
@@ -50,7 +50,7 @@
 #   sbatch emulator/gpu_job_train.sh \
 #       --loss mse --log-transform \
 #       --weight-init-scale 0.1 --alpha-init-scale 0.1 \
-#       --beta-init uniform --joint-optimizer \
+#       --beta-init uniform \
 #       --learning-rates 1e-3 --batch-sizes 256 \
 #       --max-epochs 1000 --patience 50 \
 #       --output ./emulator/runs/model_cpj_settings.pkl

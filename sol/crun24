@@ -1,0 +1,40 @@
+#!/bin/bash
+# crun24: like ~/bin/crun, but in the Ubuntu 24.04 sandbox (~/containers/ubuntu2404, glibc 2.39),
+# which upstream DISCO-EB v2 needs (numba-enzyme-cuda ships manylinux_2_38 binaries).
+# The sandbox is the official ubuntu-base-24.04.5 rootfs plus a CA bundle.
+#   - adds GPU access (--nv) automatically when the job/node has GPUs
+#   - optional:  -e NAME   activates the Python env /cfs/data/olsa2593/envs/NAME
+# Examples:
+#   crun -e cosmo3dflow python train.py
+#   crun nvidia-smi
+# Works from a plain host shell, from a Slurm job, and from inside the container
+# (inside the container it just runs the command directly).
+set -e
+ENVROOT=/cfs/data/olsa2593/envs
+IMG=$HOME/containers/ubuntu2404
+ENVNAME=""
+if [ "$1" = "-e" ]; then ENVNAME="$2"; shift 2; fi
+[ $# -gt 0 ] || { echo "usage: crun [-e ENVNAME] command [args...]" >&2; exit 2; }
+
+if [ -n "$ENVNAME" ]; then
+  [ -x "$ENVROOT/$ENVNAME/bin/python" ] || { echo "crun: no env $ENVROOT/$ENVNAME" >&2; exit 2; }
+  export VIRTUAL_ENV="$ENVROOT/$ENVNAME"
+  export PATH="$VIRTUAL_ENV/bin:$PATH"
+  export SINGULARITYENV_VIRTUAL_ENV="$VIRTUAL_ENV"
+fi
+
+# Already inside the container? Just run it.
+if [ -d /.singularity.d ]; then exec "$@"; fi
+
+# On the host: start the container.
+source /etc/profile.d/lmod.sh 2>/dev/null || source /opt/ohpc/admin/lmod/lmod/init/bash
+module load singularity/3.4.1 >/dev/null 2>&1
+# Drop settings inherited from a container shell (e.g. a job submitted from VS Code)
+unset LD_LIBRARY_PATH SINGULARITY_CONTAINER SINGULARITY_NAME SINGULARITY_ENVIRONMENT SINGULARITY_BIND
+export SINGULARITYENV_LC_ALL=C.UTF-8 SINGULARITYENV_SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
+NV=""
+if [ -n "$CUDA_VISIBLE_DEVICES" ] || [ -e /dev/nvidia0 ]; then NV="--nv"; fi
+exec singularity -s exec $NV \
+  --bind /cfs --bind /etc/slurm --bind /usr/lib64/slurm --bind /run/munge --bind /opt/ohpc \
+  --bind /etc/passwd --bind /etc/group --bind /tmp \
+  "$IMG" "$@"

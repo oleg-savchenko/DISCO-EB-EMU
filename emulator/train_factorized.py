@@ -110,7 +110,10 @@ def analytic_part(params6, k_modes, reference="primordial"):
     """Analytic log10 reference subtracted from the training targets.
 
     reference='primordial' (default): A(theta; k) = the primordial factor only
-        (lnAs/ln10 - 10) + (n_s - 1) log10(h k / k_p)  — exact.
+        (lnAs/ln10 - 10) + (n_s - 1) log10(h k / k_p)  — exact, k in h/Mpc.
+    reference='primordial_mpc': the same for k in 1/Mpc and P in Mpc^3
+        (datagen_v2/upstream data): (lnAs/ln10 - 10) + (n_s - 1) log10(k / k_p).
+        Selected automatically from the npz's k_units (resolve_reference).
     reference='eh': the matched Eisenstein-Hu reference (primordial + EH
         transfer + growth + units). The network then learns the smaller,
         BAO-localised correction R = log10 P_true - P_ref_EH. NOTE: measured to
@@ -137,10 +140,31 @@ def analytic_part(params6, k_modes, reference="primordial"):
     h    = params6[..., 2:3]
     ns   = params6[..., 3:4]
     lnAs = params6[..., 4:5]
+    if reference == "primordial_mpc":
+        # k already in 1/Mpc and P in Mpc^3 (datagen_v2/upstream data): no h anywhere
+        return (lnAs / LN10 - 10.0) + (ns - 1.0) * jnp.log10(k / KP)
     return (lnAs / LN10 - 10.0) + (ns - 1.0) * jnp.log10(h * k / KP)
 
 
-def analytic_jacobian_columns(params6, k_modes):
+def resolve_reference(reference, data):
+    """Pick the reference matching the dataset's k units ('k_units' key, h/Mpc if absent).
+
+    'primordial' on a 1/Mpc dataset becomes 'primordial_mpc'; the EH references assume
+    h/Mpc and are refused on 1/Mpc data."""
+    k_units = str(data["k_units"]) if "k_units" in data else "h/Mpc"
+    if k_units == "1/Mpc":
+        if reference == "primordial":
+            print("k_units = 1/Mpc: using reference 'primordial_mpc' "
+                  "(A = lnAs/ln10 - 10 + (n_s - 1) log10(k/k_p))")
+            return "primordial_mpc"
+        if reference != "primordial_mpc":
+            raise SystemExit(f"reference '{reference}' assumes k in h/Mpc; this dataset is in 1/Mpc")
+    elif reference == "primordial_mpc":
+        raise SystemExit("reference 'primordial_mpc' needs a dataset with k_units = 1/Mpc")
+    return reference
+
+
+def analytic_jacobian_columns(params6, k_modes, reference="primordial"):
     """Exact d log10 P / d(n_s, lnAs) — for free, no network involved.
 
     Returns dict of two (..., Nk) arrays. Useful for assembling full 6-column
@@ -150,7 +174,7 @@ def analytic_jacobian_columns(params6, k_modes):
     k = jnp.asarray(k_modes)
     h = params6[..., 2:3]
     return {
-        "n_s":          jnp.broadcast_to(jnp.log10(h * k / KP),
+        "n_s":          jnp.broadcast_to(jnp.log10((k if reference == "primordial_mpc" else h * k) / KP),
                                          params6.shape[:-1] + (k.shape[0],)),
         "ln10^{10}A_s": jnp.full(params6.shape[:-1] + (k.shape[0],), 1.0 / LN10),
     }
@@ -240,7 +264,7 @@ def train(params_np, spectra_np, k_modes, args):
                                args.loss, args.scalar_output_bias)
     val_loss_fn = jit(loss_fn)
 
-    opt         = optax.inject_hyperparams(optax.adam)(args.learning_rates[0])
+    opt         = optax.inject_hyperparams(optax.adam)(jnp.asarray(args.learning_rates[0]))
     opt_state_w = opt.init(weights)
     opt_state_h = opt.init(h_params)
 
@@ -278,8 +302,8 @@ def train(params_np, spectra_np, k_modes, args):
         zip(args.learning_rates, args.batch_sizes, args.max_epochs, args.patience)
     ):
         print(f"\nStage {stage + 1}/{n_stages}  lr={lr}  batch_size={bs}", flush=True)
-        opt_state_w.hyperparams["learning_rate"] = lr
-        opt_state_h.hyperparams["learning_rate"] = lr
+        opt_state_w.hyperparams["learning_rate"] = jnp.asarray(lr, dtype=jnp.float64)
+        opt_state_h.hyperparams["learning_rate"] = jnp.asarray(lr, dtype=jnp.float64)
 
         n_tr       = X_tr.shape[0]
         best_val   = np.inf
@@ -299,10 +323,10 @@ def train(params_np, spectra_np, k_modes, args):
                     weights, h_params, opt_state_w, opt_state_h, batch_loss = update_step(
                         weights, h_params, opt_state_w, opt_state_h, X_b, Y_b
                     )
-                    batch_losses.append(float(batch_loss))
+                    batch_losses.append(batch_loss)   # stays on device: no sync per step
 
                 val_loss = float(val_loss_fn(weights, h_params, X_val, Y_val))
-                history['train_loss'].append(float(np.mean(batch_losses)))
+                history['train_loss'].append(float(jnp.mean(jnp.stack(batch_losses))))
                 history['val_loss'].append(val_loss)
                 history['lr'].append(lr)
                 t.set_postfix(val_loss=f"{val_loss:.6f}")
@@ -386,7 +410,7 @@ def build_parser():
                    help="Optional independent test .npz for final metrics")
     p.add_argument("--output", default="./emulator/runs/model_factorized.pkl")
     p.add_argument("--reference",
-                   choices=["primordial", "eh", "eh_no_growth"], default="primordial",
+                   choices=["primordial", "primordial_mpc", "eh", "eh_no_growth"], default="primordial",
                    help="Analytic part subtracted before learning. 'primordial': "
                         "n_s/A_s factor only (default). 'eh': matched "
                         "Eisenstein-Hu reference (primordial + transfer + growth) "
@@ -438,6 +462,7 @@ def main():
     params_np  = data["cosmo_params_samples"]
     spectra_np = data["power_spectra"]
     k_modes    = data["k_modes"]
+    args.reference = resolve_reference(args.reference, data)
     if args.n_train > 0:
         params_np  = params_np[:args.n_train]
         spectra_np = spectra_np[:args.n_train]

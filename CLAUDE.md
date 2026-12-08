@@ -51,7 +51,12 @@ Sol gotchas:
 - **Slurm 18.08:** request GPUs with `--gres=gpu:1`, not `--gpus`.
 - **Never use a bare `srun`** inside a batch script. Nodes are shared (select/linear), so `srun` launches several copies. Call `$PY` directly.
 - **Stale script:** `gpu_job.sh` at the repo root calls the non-existent `emulator/data_generation.py`. Use `emulator/training_data/gpu_job_generate.sh` instead.
-- **Jupyter:** `emulator/my_gpu_jupyter_job.sh` needs jupyter, which is not installed in the `discoeb` env.
+- **Jupyter:**
+  - The server runs from the shared env `/cfs/data/olsa2593/envs/jupyter` (JupyterLab 4, nbconvert).
+  - Kernels "Python (discoeb)" and "Python (jaxemu)" are registered in `~/.local/share/jupyter/kernels`. To add an env: `uv pip install ipykernel` into it, then `python -m ipykernel install --user --name ENV`.
+  - GPU server: `sbatch emulator/my_gpu_jupyter_job.sh`; the job log prints the ssh tunnel and the token URL.
+  - Headless: `~/bin/crun -e jupyter jupyter nbconvert --execute --ExecutePreprocessor.kernel_name=discoeb ...`.
+  - `discoeb2` (24.04 container) cannot be a kernel of this server.
 
 GPU throughput on Sol matches Snellius: about 116 s to compile, then about 44 s per batch of 32 cosmologies × 420 k.
 
@@ -93,7 +98,7 @@ Numerics:
   | 0.01865–0.02625 | 0.05–0.255 | 0.64–0.82 | 0.84–1.1 | 1.61–3.91 | 0–5 |
 - **k-grid:** 420 log-spaced points in [1e-5, 10] h/Mpc. Solver settings: rtol = atol = 1e-4.
 - **Network:** CosmoPower-style MLP, 3×512, with learnable activation f(x) = (β + σ(αx)(1−β))·x. Inputs and outputs are standardised.
-- **Training schedule:** 5-stage Adam, lr 1e-2 → 1e-6, batch 1024, patience 100 per stage, RMSE loss, float64. `train.py` now **defaults to the joint optimizer** (one Adam for weights and activations); `--no-joint-optimizer` gives the legacy two-optimizer behaviour.
+- **Training schedule:** 5-stage Adam, lr 1e-2 → 1e-6, batch 1024, patience 100 per stage, RMSE loss, float64. The default "joint optimizer" computes the weight and activation gradients in one backward pass. `--no-joint-optimizer` uses two passes and gives a **bit-identical** model, only slower: Adam is elementwise. The gain once credited to the joint optimizer was seed noise.
 - **Always train on log10 P(k).** Legacy linear-P(k) training gave max errors of 1000% or more. See `emulator/jax_nn.py`'s docstring for the three bugs fixed relative to `jax_nn_legacy.py`.
 
 ### Data generation (`emulator/training_data/`)
@@ -124,7 +129,7 @@ Numerics:
 | Script | Target and loss |
 |---|---|
 | `train.py` | log10 P, value loss only (baseline) |
-| `train_sobolev.py` | + λ·RMSE(J_pred − J_true), `--jac-norm none` (default; best). The `feat_std` / `rms_column` / `rms_kcolumn` options were all worse for ω_b |
+| `train_sobolev.py` | + λ·RMSE(J_pred − J_true). **Use `--jac-norm power --jac-alpha 1 --sobolev-lambda 3`** (equal relative weight per Jacobian column). This is the same loss as the older `--jac-norm rms_column` with λ ≈ 3.2. On upstream data at N = 10k it beats the default raw `--jac-norm none` on every metric: P(k) median 0.41×, ∂h and ∂z about 0.15×, gradient error 0.32×. Also `--deriv-agg logsum` and `--stop-on fn` (both tested, not better). See `emulator/loss_weighting/README.md` |
 | `train_factorized.py` | log10 P = analytic reference A(θ) + MLP(ω_b, ω_cdm, h, z). `--reference primordial` (default), `eh` or `eh_no_growth`. The n_s and A_s gradients are exact |
 | `train_factorized_sobolev.py` | Factorized + Sobolev on the residual Jacobian. **Its default `--reference eh` is not the best: pass `--reference primordial`** |
 | `train_k_sobolev.py` | + λ_k·RMSE of the finite-difference d log P / d log k (best: λ_k = 0.3, order 2). Doesn't help θ-gradients |
@@ -155,6 +160,18 @@ Numerics:
 | 13-tuple | `jax_nn.py` (`log_transform` not stored; evaluators assume `True`) |
 | dict with `format="factorized_v1"` | `train_factorized*.py`. Keys: weights, h_params, norm stats, `learned_idx`, `reference`, `k_modes`, `k_p` and, for Sobolev runs, `sobolev_lambda` and `jac_norm` |
 
+## Faster data generation and the upstream study (Dec 2026)
+
+- **`emulator/datagen_v2/`: exact, faster generators on our fork.**
+  - Lanes sorted by a step-count predictor, and one-pass P+J via `custom_linear_solve` tangents.
+  - About 2.7 spectra/s and 1.7 P+J/s on an A100, against 0.7 and 0.27 for production.
+- **`emulator/datagen_v2/upstream/`: upstream DISCO-EB v2.5 (modax GPU kernels).**
+  - It runs in a separate Ubuntu 24.04 container (`sol/crun24`) and env `discoeb2`.
+  - About 131 spectra/s and 17 P+J/s in float64. The generator is `gen_upstream.py`: k fixed in 1/Mpc, P in Mpc³, exact z column.
+- **The vanilla-vs-Sobolev study on upstream data:** results and figures in `emulator/datagen_v2/upstream/README.md` and `results/figs/`.
+  - With cheap data, training time is about half the GPU budget.
+  - With the default raw loss, value-only matched or beat Sobolev at equal GPU time. With equal relative column weights, Sobolev wins on gradients (h, z, overall) at about 1,000–1,300 GPU s, and value-only still wins on median P(k).
+
 ## Current state of results (4k test set, fractional |ΔP/P|)
 
 | Model | median | p95 | max |
@@ -169,25 +186,29 @@ Numerics:
 - **Default choice:** `model_factorized_sobolev_primordial.pkl`. It is tied on P(k), has the lowest max and rms error, and its n_s and A_s gradients are exact by construction.
 - **The EH reference** was *worse* than the primordial reference at N = 10k, contrary to `text_files/eh_reference_comparison.md`.
 - **Error floor:** there is a shared floor of about 0.017%. The notes attribute it to solver noise at rtol = 1e-4, not to training-set size, so **scaling to 50k is unlikely to help**. Regenerating data at a tighter rtol is the suggested lever.
+- **The max-error floor (upstream data) is in the test set:** every good model's worst errors (1.1–1.3e-3) sit at the same 4 test cosmologies at k > 7 /Mpc (`emulator/pca/README.md`). PCA output layers (`emulator/pca/`) did not help.
 - **Data efficiency:** Sobolev with about 3k cosmologies matches value-only with 10k (`runs/scaling_analysis_v7`). With V7 Jacobians, Sobolev wins at equal GPU time.
 
 ## Known issues
 
-- **Best weights not kept:** all trainers keep the *last* weights of each stage, not the best-validation ones.
-- **Wrong parameter label:** when the npz has no `cosmo_params_names`, `train_sobolev.py` and `train_full_sobolev.py` fall back to the EH names and label ln A_s as "sigma8" in plots and CSVs.
+- **Best weights not kept:** all trainers keep the *last* weights of each stage, not the best-validation ones. In the final stage this costs only 0–2% of validation loss (measured on the old N-scaling runs).
+- **Sobolev early stopping follows the derivative term:** `val_total` is 45–500× the value loss at the end, so patience tracks the Jacobian plateau. Stopping on the value loss instead (`--stop-on fn`) changed nothing beyond seed scatter.
+- **The step budget grows with N:** patience and max-epochs count epochs at batch 1024, so a 3k run gets about 3 steps per epoch and a 100k run about 88. This confounds curves across N.
 - **Undocumented merge:** no script in the repo merges `jacobians_*.npz` slices into `training_data_10k.npz`.
-- **Stale comment:** `gpu_job_train.sh`'s header still says the optimizer default is "two separate".
 
 ## Open directions (from `text_files/` notes)
 
 1. **Robust model ranking:** multi-seed (3–5) runs of the top Sobolev variants, plus a fresh untouched test set. λ and the reference were tuned on the current 4k test set.
-2. **Loss weighting:** try tempered Jacobian whitening (α = 0.25 / 0.5) and floored k-column weights, then retune λ.
+2. **Loss weighting:** done 8 Dec 2026 (`emulator/loss_weighting/`).
+   - The raw pooled loss put about 70% of each update on ∂ω_b and under 1% on h, n_s, A_s and z together. λ barely matters (±20% over 0.3–3).
+   - Equal relative column weights (α = 1, λ = 3) win on every metric.
+   - Still open: floored per-k weights; whether ∂ω_b (about 1.5e-3 in every Sobolev setting) is limited by solver noise in the Jacobians.
 3. **Lower floor:** generate training data at rtol = 1e-5 to get below 0.017%.
 4. **Factorize growth for z:** z is the hardest Jacobian column.
 5. **Extend to 9 parameters:** add w0, wa and m_ν. The fast-Jacobian tricks are already validated for them. Keep w priors non-phantom.
 6. **Faster Jacobian generation:** bucket k-modes by solver step count (about 85% of lane-steps are masked no-ops), for a possible further ~2×.
 7. **Fisher / HMC:** `notebooks/paper_scripts/nb_discoeb_fisher_forecast_emu.ipynb` has the emulator Fisher forecast. Next is HMC with posterior comparison against the full solver.
-8. **Training-loop fixes:** keep best-val weights, log the loss per Jacobian column, avoid a host sync per minibatch, try float32.
+8. **Training-loop fixes:** keep best-val weights, log the loss per Jacobian column, try float32 or `lax.scan` epochs, and choose a balanced Sobolev stopping criterion. The per-step host sync, the unjitted monitor and the per-stage retrace were fixed on 8 Dec 2026.
 
 ## Key technical notes
 
